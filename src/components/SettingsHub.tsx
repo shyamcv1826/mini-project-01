@@ -29,7 +29,7 @@ import { PhoneInput } from './PhoneInput.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { detectDefaultCountryCode, isValidTenDigitPhone } from '../lib/phone.ts';
 
-type SettingsSection = 'alarm' | 'profile' | 'privacy' | 'notifications' | 'permissions';
+type SettingsSection = 'notifications' | 'profile' | 'privacy' | 'permissions';
 
 interface SettingsHubProps {
   user: AppUser;
@@ -80,7 +80,7 @@ export function SettingsHub({
   onToast,
 }: SettingsHubProps) {
   const { language, setLanguage } = useLanguage();
-  const [section, setSection] = useState<SettingsSection>('alarm');
+  const [section, setSection] = useState<SettingsSection>('notifications');
 
   // Personal details form state
   const avatarInputRef = useRef<HTMLInputElement>(null);
@@ -284,10 +284,9 @@ export function SettingsHub({
   };
 
   const sections: Array<{ id: SettingsSection; label: string; icon: typeof Volume2 }> = [
-    { id: 'alarm', label: 'Test Alarm', icon: Volume2 },
+    { id: 'notifications', label: 'Notifications & Alarms', icon: BellRing },
     { id: 'profile', label: 'Personal Details', icon: UserCircle2 },
     { id: 'privacy', label: 'Privacy Details', icon: ShieldCheck },
-    { id: 'notifications', label: 'Notifications', icon: BellRing },
     { id: 'permissions', label: 'Permissions', icon: KeyRound },
   ];
 
@@ -316,85 +315,7 @@ export function SettingsHub({
         })}
       </div>
 
-      {/* SECTION 1: TEST ALARM */}
-      {section === 'alarm' && (
-        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h2 className="font-display text-lg font-bold text-slate-900">Alarm &amp; Notification Self-Check</h2>
-              <p className="text-xs text-slate-500 max-w-xl leading-relaxed">
-                Test both the in-app alarm popup/chime sound and your browser push notification permission right now to be sure medication reminders never miss a beat.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleRunTestAlarmCheck()}
-              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#0D9488] to-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:from-teal-700 hover:to-emerald-700 shadow-md shadow-teal-900/10 cursor-pointer whitespace-nowrap"
-            >
-              <Volume2 className="h-4 w-4" />
-              <span>Trigger Test Alarm</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-1">
-              <p className="text-xs font-medium text-slate-500">Selected Alarm Tone</p>
-              <p className="text-sm font-bold capitalize text-slate-900">{notifPrefs.tone}</p>
-              <button
-                type="button"
-                onClick={() => playTonePreview(notifPrefs.tone)}
-                className="mt-1 inline-flex items-center gap-1 text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer"
-              >
-                <Play className="h-3 w-3" />
-                <span>Play chime preview</span>
-              </button>
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-1">
-              <p className="text-xs font-medium text-slate-500">Browser Notifications</p>
-              <p
-                className={`text-sm font-bold ${
-                  notifPermission === 'granted'
-                    ? 'text-emerald-700'
-                    : notifPermission === 'denied'
-                      ? 'text-red-600'
-                      : 'text-amber-700'
-                }`}
-              >
-                {notifPermission === 'granted'
-                  ? 'Allowed'
-                  : notifPermission === 'denied'
-                    ? 'Blocked'
-                    : notifPermission === 'unsupported'
-                      ? 'Unsupported'
-                      : 'Not Yet Enabled'}
-              </p>
-              {notifPermission !== 'granted' && notifPermission !== 'unsupported' && (
-                <button
-                  type="button"
-                  onClick={() => void onEnableNotifications()}
-                  className="mt-1 text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer"
-                >
-                  Request permission
-                </button>
-              )}
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-1">
-              <p className="text-xs font-medium text-slate-500">Snooze Interval</p>
-              <p className="text-sm font-bold text-slate-900">{notifPrefs.snoozeMinutes} minutes</p>
-              <p className="text-[11px] text-slate-500">
-                Quiet hours: {notifPrefs.quietHoursEnabled ? `${notifPrefs.quietStart}–${notifPrefs.quietEnd}` : 'Off'}
-              </p>
-            </div>
-          </div>
-
-          {alarmCheckStatus && (
-            <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900">
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-              <span>{alarmCheckStatus}</span>
-            </div>
-          )}
-        </section>
-      )}
+      {/* Personal, Privacy, Notifications & Alarms, Permissions sections below */}
 
       {/* SECTION 2: PERSONAL DETAILS */}
       {section === 'profile' && (
@@ -659,18 +580,96 @@ export function SettingsHub({
         </section>
       )}
 
-      {/* SECTION 4: NOTIFICATION DETAILS */}
+      {/* SECTION: NOTIFICATIONS & ALARMS (includes Test Alarm preview) */}
       {section === 'notifications' && (
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-display text-lg font-bold text-slate-900">Notification Preferences</h2>
-              <p className="text-xs text-slate-500">Customize reminder sound, snooze interval, quiet hours, and language.</p>
+              <h2 className="font-display text-lg font-bold text-slate-900">Notifications &amp; Alarms</h2>
+              <p className="text-xs text-slate-500">Test your alarm chime, manage browser alerts, and customize snooze and quiet hours.</p>
             </div>
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-slate-600">Language:</span>
               <LanguageSwitcher value={language} onChange={setLanguage} compact />
             </div>
+          </div>
+
+          {/* Test Alarm Preview Card */}
+          <div className="rounded-2xl border border-teal-200 bg-teal-50/50 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <h3 className="font-display text-base font-bold text-slate-900">Test Alarm</h3>
+                <p className="text-xs text-slate-600 max-w-xl leading-relaxed">
+                  Preview the full alarm modal, Web Audio chime, and browser notification check without creating a dose log or changing medicine stock.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRunTestAlarmCheck()}
+                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#0D9488] to-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:from-teal-700 hover:to-emerald-700 shadow-md shadow-teal-900/10 cursor-pointer whitespace-nowrap"
+              >
+                <Volume2 className="h-4 w-4" />
+                <span>Test Alarm</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-1">
+                <p className="text-[11px] font-medium text-slate-500">Selected Alarm Tone</p>
+                <p className="text-sm font-bold capitalize text-slate-900">{notifPrefs.tone}</p>
+                <button
+                  type="button"
+                  onClick={() => playTonePreview(notifPrefs.tone)}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer"
+                >
+                  <Play className="h-3 w-3" />
+                  <span>Play chime preview</span>
+                </button>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-1">
+                <p className="text-[11px] font-medium text-slate-500">Browser Notifications</p>
+                <p
+                  className={`text-sm font-bold ${
+                    notifPermission === 'granted'
+                      ? 'text-emerald-700'
+                      : notifPermission === 'denied'
+                        ? 'text-red-600'
+                        : 'text-amber-700'
+                  }`}
+                >
+                  {notifPermission === 'granted'
+                    ? 'Allowed'
+                    : notifPermission === 'denied'
+                      ? 'Blocked'
+                      : notifPermission === 'unsupported'
+                        ? 'Unsupported'
+                        : 'Not Yet Enabled'}
+                </p>
+                {notifPermission !== 'granted' && notifPermission !== 'unsupported' && (
+                  <button
+                    type="button"
+                    onClick={() => void onEnableNotifications()}
+                    className="text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer"
+                  >
+                    Request permission
+                  </button>
+                )}
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-1">
+                <p className="text-[11px] font-medium text-slate-500">Snooze Interval</p>
+                <p className="text-sm font-bold text-slate-900">{notifPrefs.snoozeMinutes} minutes</p>
+                <p className="text-[11px] text-slate-500">
+                  Quiet hours: {notifPrefs.quietHoursEnabled ? `${notifPrefs.quietStart}–${notifPrefs.quietEnd}` : 'Off'}
+                </p>
+              </div>
+            </div>
+
+            {alarmCheckStatus && (
+              <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-4 py-2.5 text-xs font-medium text-emerald-900">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                <span>{alarmCheckStatus}</span>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">

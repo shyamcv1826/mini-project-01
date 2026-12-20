@@ -16,6 +16,7 @@ export interface ActiveAlarm {
 
 interface DoseAlarmModalProps {
   alarm: ActiveAlarm | null;
+  snoozeMinutes?: number;
   onMarkTaken: (alarm: ActiveAlarm) => void;
   onSnooze: (alarm: ActiveAlarm) => void;
   onDismiss: (alarm: ActiveAlarm) => void;
@@ -23,6 +24,7 @@ interface DoseAlarmModalProps {
 
 export function DoseAlarmModal({
   alarm,
+  snoozeMinutes = 15,
   onMarkTaken,
   onSnooze,
   onDismiss,
@@ -190,7 +192,7 @@ export function DoseAlarmModal({
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors cursor-pointer"
               >
                 <Clock className="h-3.5 w-3.5" />
-                <span>{t.alarmSnooze}</span>
+                <span>{snoozeMinutes === 15 ? t.alarmSnooze : `Snooze (${snoozeMinutes} min)`}</span>
               </button>
               <button
                 type="button"

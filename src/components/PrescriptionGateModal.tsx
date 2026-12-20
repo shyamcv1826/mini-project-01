@@ -153,7 +153,7 @@ export function PrescriptionGateModal({
 
         <div className="p-6 space-y-5">
           <p className="text-sm text-slate-600 leading-relaxed">
-            This medication requires a valid prescription. Upload your PDF, JPG, or PNG copy below before proceeding to <strong className="font-semibold text-slate-900">{actionLabel}</strong>.
+            This medication requires a <strong>verified prescription</strong> before ordering or scheduling. Upload a clear JPG or PNG photo for instant automated verification — PDFs stay <strong>Pending Verification</strong> and keep ordering locked until verified.
           </p>
 
           {!fileMeta ? (
@@ -235,9 +235,13 @@ export function PrescriptionGateModal({
                   </button>
                 </div>
               ) : (
-                <div className="flex items-center gap-1.5 text-xs text-emerald-700">
+                <div className="flex items-center gap-1.5 text-xs text-teal-700">
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>{isImage ? t.photoVerified : 'PDF validated locally and ready to attach.'}</span>
+                  <span>
+                    {isImage
+                      ? 'Image looks readable — server will verify authenticity and medicine match on upload.'
+                      : 'PDF attached — will be saved as Pending Verification (ordering stays locked until verified).'}
+                  </span>
                 </div>
               )}
             </div>
@@ -276,7 +280,7 @@ export function PrescriptionGateModal({
             onClick={handleSubmit}
             className="rounded-lg bg-teal-600 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
-            {submitting ? 'Uploading…' : `Attach Rx & ${actionLabel}`}
+            {submitting ? 'Verifying & Uploading…' : `Verify Rx & ${actionLabel}`}
           </button>
         </div>
       </div>

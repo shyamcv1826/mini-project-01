@@ -3,10 +3,13 @@ import type { AlarmTone } from './preferences.ts';
 /**
  * Gentle repeating clinical alarm synthesized via the Web Audio API.
  * Avoids external MP3 dependencies that can fail to load in sandboxed or offline browsers.
+ * Awaits AudioContext.resume() before scheduling oscillators so chimes are not dropped
+ * on browsers that suspend audio after backgrounding or before the first gesture.
  */
 
 let audioCtx: AudioContext | null = null;
 let repeatTimer: number | null = null;
+let activePlayToken = 0;
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -20,14 +23,20 @@ function getAudioContext(): AudioContext | null {
   return audioCtx;
 }
 
-function playSingleChimePattern(tone: AlarmTone = 'calm'): void {
+async function ensureRunningAudioContext(): Promise<AudioContext | null> {
   const ctx = getAudioContext();
-  if (!ctx) return;
-
+  if (!ctx) return null;
   if (ctx.state === 'suspended') {
-    void ctx.resume().catch(() => {});
+    try {
+      await ctx.resume();
+    } catch {
+      return null;
+    }
   }
+  return ctx.state === 'running' ? ctx : null;
+}
 
+function scheduleChimeNotes(ctx: AudioContext, tone: AlarmTone): void {
   const now = ctx.currentTime;
   const notes =
     tone === 'pulse'
@@ -65,20 +74,29 @@ function playSingleChimePattern(tone: AlarmTone = 'calm'): void {
   }
 }
 
+async function playSingleChimePattern(tone: AlarmTone = 'calm', expectedToken?: number): Promise<void> {
+  const ctx = await ensureRunningAudioContext();
+  if (!ctx) return;
+  if (expectedToken !== undefined && expectedToken !== activePlayToken) return;
+  scheduleChimeNotes(ctx, tone);
+}
+
 export function playTonePreview(tone: AlarmTone): void {
   unlockAudioContext();
-  playSingleChimePattern(tone);
+  void playSingleChimePattern(tone);
 }
 
 export function startAlarmSound(tone: AlarmTone = 'calm'): void {
   stopAlarmSound();
-  playSingleChimePattern(tone);
+  const token = ++activePlayToken;
+  void playSingleChimePattern(tone, token);
   repeatTimer = window.setInterval(() => {
-    playSingleChimePattern(tone);
+    void playSingleChimePattern(tone, token);
   }, 3200);
 }
 
 export function stopAlarmSound(): void {
+  activePlayToken++;
   if (repeatTimer !== null) {
     window.clearInterval(repeatTimer);
     repeatTimer = null;
@@ -87,9 +105,17 @@ export function stopAlarmSound(): void {
 
 export function unlockAudioContext(): void {
   const ctx = getAudioContext();
-  if (ctx && ctx.state === 'suspended') {
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
     void ctx.resume().catch(() => {});
   }
+}
+
+export function getLocalDateISO(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 export function getLocalHHMM(date: Date = new Date()): string {

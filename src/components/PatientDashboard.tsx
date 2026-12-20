@@ -24,7 +24,6 @@ import {
   XCircle,
   Hourglass,
   Eye,
-  Volume2,
   Pill,
   CalendarX2,
   BookmarkPlus,
@@ -36,6 +35,7 @@ import {
   FileScan,
   Lock,
   HeartPulse,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   AppUser,
@@ -52,6 +52,7 @@ import { apiFetch } from '../lib/api.ts';
 import { PHARMACY_PARTNERS } from '../lib/pharmacies.ts';
 import {
   formatCountdown,
+  getLocalDateISO,
   getLocalHHMM,
   getMinutesFromMidnight,
   startAlarmSound,
@@ -92,7 +93,7 @@ import {
 } from '../lib/utils.ts';
 import { MedicineImage } from './MedicineImage.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
-import { PharmacyOrderDrawer } from './PharmacyOrderDrawer.tsx';
+import { PharmacyOrderDrawer, type OrderTarget } from './PharmacyOrderDrawer.tsx';
 import { PrescriptionGateModal } from './PrescriptionGateModal.tsx';
 import { AddReminderModal } from './AddReminderModal.tsx';
 import { DoseAlarmModal, type ActiveAlarm } from './DoseAlarmModal.tsx';
@@ -114,32 +115,94 @@ interface PatientDashboardProps {
 const SYMPTOM_CHIPS = ['fever', 'migraine', 'allergy', 'acidity', 'cough', 'asthma', 'diabetes', 'bacterial infection'];
 const QUICK_SYMPTOMS = ['fever', 'migraine', 'allergy', 'cough', 'acidity'];
 const TRIGGERED_STORAGE_KEY = 'medibridge_triggered_alarms_v1';
+const SNOOZE_STORAGE_KEY = 'medibridge_snoozed_alarms_v1';
 const CUSTOM_MED_PHOTOS_KEY = 'medibridge_custom_med_photos_v1';
-const SNOOZE_MINUTES = 10;
+const SNOOZE_MINUTES = 15;
 
 interface SnoozeEntry {
   reminderId: number;
+  scheduledDate: string;
   scheduledTime: string;
   triggerAt: number;
 }
 
-function loadTriggeredSet(): Set<string> {
+function getTriggeredStorageKey(userId: number): string {
+  return `${TRIGGERED_STORAGE_KEY}_${userId}`;
+}
+
+function getSnoozeStorageKey(userId: number): string {
+  return `${SNOOZE_STORAGE_KEY}_${userId}`;
+}
+
+function loadTriggeredSet(userId: number): Set<string> {
   if (typeof window === 'undefined') return new Set();
+  const today = getLocalDateISO();
   try {
-    const raw = window.sessionStorage.getItem(TRIGGERED_STORAGE_KEY);
+    const raw = window.localStorage.getItem(getTriggeredStorageKey(userId));
     if (!raw) return new Set();
     const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? new Set(arr.filter((v): v is string => typeof v === 'string')) : new Set();
+    if (!Array.isArray(arr)) return new Set();
+    return new Set(
+      arr.filter((v): v is string => typeof v === 'string' && v.includes(`__${today}__`)),
+    );
   } catch {
     return new Set();
   }
 }
 
-function saveTriggeredSet(set: Set<string>): void {
+function saveTriggeredSet(userId: number, set: Set<string>): void {
   if (typeof window === 'undefined') return;
   try {
-    const recent = Array.from(set).slice(-200);
-    window.sessionStorage.setItem(TRIGGERED_STORAGE_KEY, JSON.stringify(recent));
+    const today = getLocalDateISO();
+    const recent = Array.from(set)
+      .filter((k) => k.includes(`__${today}__`))
+      .slice(-200);
+    window.localStorage.setItem(getTriggeredStorageKey(userId), JSON.stringify(recent));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadSnoozeMap(userId: number): Map<string, SnoozeEntry> {
+  const map = new Map<string, SnoozeEntry>();
+  if (typeof window === 'undefined') return map;
+  const today = getLocalDateISO();
+  try {
+    const raw = window.localStorage.getItem(getSnoozeStorageKey(userId));
+    if (!raw) return map;
+    const obj = JSON.parse(raw) as Record<string, SnoozeEntry>;
+    if (!obj || typeof obj !== 'object') return map;
+    for (const [k, entry] of Object.entries(obj)) {
+      if (
+        entry &&
+        typeof entry.reminderId === 'number' &&
+        typeof entry.scheduledTime === 'string' &&
+        typeof entry.triggerAt === 'number' &&
+        Number.isFinite(entry.triggerAt) &&
+        (!entry.scheduledDate || entry.scheduledDate === today)
+      ) {
+        map.set(k, {
+          reminderId: entry.reminderId,
+          scheduledDate: entry.scheduledDate || today,
+          scheduledTime: entry.scheduledTime,
+          triggerAt: entry.triggerAt,
+        });
+      }
+    }
+  } catch {
+    // Ignore corrupted cache
+  }
+  return map;
+}
+
+function saveSnoozeMap(userId: number, map: Map<string, SnoozeEntry>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const obj: Record<string, SnoozeEntry> = {};
+    for (const [k, v] of map.entries()) {
+      obj[k] = v;
+    }
+    window.localStorage.setItem(getSnoozeStorageKey(userId), JSON.stringify(obj));
   } catch {
     // Ignore storage quota errors
   }
@@ -248,10 +311,11 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   const [scanError, setScanError] = useState<string | null>(null);
   const rxInputTriggerRef = useRef<HTMLInputElement>(null);
 
-  // Delete confirmation modals for prescriptions & order history
+  // Delete confirmation & Rx verification loading state
   const [deleteConfirmRx, setDeleteConfirmRx] = useState<Prescription | null>(null);
   const [deleteConfirmOrder, setDeleteConfirmOrder] = useState<OrderRedirectLog | null>(null);
   const [deletingItem, setDeletingItem] = useState(false);
+  const [verifyingRxId, setVerifyingRxId] = useState<number | null>(null);
 
   useEffect(() => {
     setSidebarAvatarError(false);
@@ -286,12 +350,18 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   );
   const [notifDismissed, setNotifDismissed] = useState(false);
 
-  // Active in-app alarm state & tracking refs
+  // Active in-app alarm state & persistent tracking refs
   const [activeAlarm, setActiveAlarm] = useState<ActiveAlarm | null>(null);
-  const triggeredKeysRef = useRef<Set<string>>(loadTriggeredSet());
-  const snoozeQueueRef = useRef<Map<string, SnoozeEntry>>(new Map());
+  const triggeredKeysRef = useRef<Set<string>>(loadTriggeredSet(user.id));
+  const snoozeQueueRef = useRef<Map<string, SnoozeEntry>>(loadSnoozeMap(user.id));
   const remindersRef = useRef<Reminder[]>([]);
   const doseLogsRef = useRef<DoseLog[]>([]);
+  const swActionHandledRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    triggeredKeysRef.current = loadTriggeredSet(user.id);
+    snoozeQueueRef.current = loadSnoozeMap(user.id);
+  }, [user.id]);
 
   useEffect(() => {
     remindersRef.current = reminders;
@@ -308,15 +378,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   }, []);
 
   // Modals / Drawers
-  const [orderTarget, setOrderTarget] = useState<{
-    medicineId?: number | null;
-    medicineName: string;
-    strength?: string;
-    dosageForm?: string;
-    imageUrl?: string | null;
-    isRxRequired?: boolean;
-    verifiedPrescriptionName?: string | null;
-  } | null>(null);
+  const [orderTarget, setOrderTarget] = useState<OrderTarget | null>(null);
 
   const [addReminderOpen, setAddReminderOpen] = useState(false);
   const [editReminder, setEditReminder] = useState<Reminder | null>(null);
@@ -356,51 +418,85 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
   }, []);
 
-  const clearAlarmKeysForReminder = useCallback((reminderId: number) => {
-    const prefix = `${reminderId}__`;
-    let changed = false;
-    for (const key of Array.from(triggeredKeysRef.current)) {
-      if (key.startsWith(prefix)) {
-        triggeredKeysRef.current.delete(key);
-        changed = true;
-      }
-    }
-    if (changed) saveTriggeredSet(triggeredKeysRef.current);
-
-    for (const [k, entry] of Array.from(snoozeQueueRef.current.entries())) {
-      if (entry.reminderId === reminderId) {
-        snoozeQueueRef.current.delete(k);
-      }
-    }
-  }, []);
-
-  const sendBrowserNotification = useCallback(async (title: string, body: string, tag: string) => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
-    if (Notification.permission !== 'granted') return;
-    try {
-      if ('serviceWorker' in navigator) {
-        const reg = await navigator.serviceWorker.getRegistration();
-        if (reg && 'showNotification' in reg) {
-          await reg.showNotification(title, {
-            body,
-            tag,
-            requireInteraction: true,
-          });
-          return;
+  const clearAlarmKeysForReminder = useCallback(
+    (reminderId: number) => {
+      const prefix = `${reminderId}__`;
+      let triggeredChanged = false;
+      for (const key of Array.from(triggeredKeysRef.current)) {
+        if (key.startsWith(prefix)) {
+          triggeredKeysRef.current.delete(key);
+          triggeredChanged = true;
         }
       }
-      new Notification(title, { body, tag });
-    } catch {
-      // Safe fallback
-    }
-  }, []);
+      if (triggeredChanged) saveTriggeredSet(user.id, triggeredKeysRef.current);
+
+      let snoozeChanged = false;
+      for (const [k, entry] of Array.from(snoozeQueueRef.current.entries())) {
+        if (entry.reminderId === reminderId) {
+          snoozeQueueRef.current.delete(k);
+          snoozeChanged = true;
+        }
+      }
+      if (snoozeChanged) saveSnoozeMap(user.id, snoozeQueueRef.current);
+    },
+    [user.id],
+  );
+
+  const sendBrowserNotification = useCallback(
+    async (
+      title: string,
+      body: string,
+      tag: string,
+      meta?: {
+        reminderId: number;
+        scheduledDate: string;
+        scheduledTime: string;
+        snoozeMinutes: number;
+      },
+    ) => {
+      if (typeof window === 'undefined' || !('Notification' in window)) return;
+      if (Notification.permission !== 'granted') return;
+      try {
+        const baseOptions: NotificationOptions & {
+          actions?: Array<{ action: string; title: string }>;
+          renotify?: boolean;
+        } = {
+          body,
+          tag,
+          icon: '/images/medibridge-logo.jpg',
+          badge: '/images/medibridge-logo.jpg',
+          requireInteraction: true,
+          renotify: true,
+          data: meta ?? {},
+        };
+        if (meta && meta.reminderId > 0) {
+          baseOptions.actions = [
+            { action: 'snooze', title: `Snooze (${meta.snoozeMinutes} min)` },
+            { action: 'taken', title: 'Mark Taken' },
+          ];
+        }
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg && 'showNotification' in reg) {
+            await reg.showNotification(title, baseOptions);
+            return;
+          }
+        }
+        new Notification(title, { body, tag, icon: '/images/medibridge-logo.jpg' });
+      } catch {
+        // Safe fallback
+      }
+    },
+    [],
+  );
 
   const fireAlarm = useCallback(
     (reminder: Reminder, scheduledTime: string, key: string, isTest = false) => {
+      const localDate = getLocalDateISO();
       const takenSlotsToday = doseLogsRef.current.filter(
         (l) =>
           l.reminderId === reminder.id &&
-          l.scheduledDate === getTodayISO() &&
+          l.scheduledDate === localDate &&
           l.status === 'TAKEN',
       ).length;
       const inQuietHours =
@@ -417,9 +513,21 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
       const body = `${reminder.dosage} · Take ${reminder.doseCount} ${
         reminder.doseCount === 1 ? 'unit' : 'units'
       } (${formatMealRelation(reminder.mealRelation)})`;
-      void sendBrowserNotification(title, body, `medibridge-${key}`);
+      void sendBrowserNotification(
+        title,
+        body,
+        `medibridge-${key}`,
+        isTest || reminder.id <= 0
+          ? undefined
+          : {
+              reminderId: reminder.id,
+              scheduledDate: localDate,
+              scheduledTime,
+              snoozeMinutes: activeSnoozeMinutes,
+            },
+      );
     },
-    [sendBrowserNotification, notifPrefs],
+    [sendBrowserNotification, notifPrefs, activeSnoozeMinutes],
   );
 
   const loadAll = useCallback(async () => {
@@ -461,32 +569,47 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     }
   }, []);
 
+  // Keep AudioContext unlocked across repeated user gestures and tab resumes
   useEffect(() => {
     const handleGesture = () => unlockAudioContext();
-    window.addEventListener('pointerdown', handleGesture, { once: true });
-    window.addEventListener('keydown', handleGesture, { once: true });
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        unlockAudioContext();
+      }
+    };
+    window.addEventListener('pointerdown', handleGesture, { passive: true });
+    window.addEventListener('keydown', handleGesture, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       window.removeEventListener('pointerdown', handleGesture);
       window.removeEventListener('keydown', handleGesture);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, []);
 
-  // 15-second local-time scheduler checking exact HH:mm slots and snoozed alarms
+  // 5-second local-time scheduler checking persisted snoozes and exact HH:mm slots (zero UTC drift)
   useEffect(() => {
     const tick = () => {
       const current = new Date();
       setNowDate(current);
 
-      const currentDateISO = getTodayISO();
+      const currentDateISO = getLocalDateISO(current);
       const currentHHMM = getLocalHHMM(current);
       const currentMs = current.getTime();
       const list = remindersRef.current;
       const logs = doseLogsRef.current;
 
+      // 1) Check persisted snooze queue first so snoozed alarms re-fire even after the original HH:MM minute passed
       for (const [snoozeKey, entry] of Array.from(snoozeQueueRef.current.entries())) {
+        if (entry.scheduledDate && entry.scheduledDate !== currentDateISO) {
+          snoozeQueueRef.current.delete(snoozeKey);
+          saveSnoozeMap(user.id, snoozeQueueRef.current);
+          continue;
+        }
         if (currentMs >= entry.triggerAt) {
           snoozeQueueRef.current.delete(snoozeKey);
-          const rem = list.find((r) => r.id === entry.reminderId);
+          saveSnoozeMap(user.id, snoozeQueueRef.current);
+          const rem = list.find((r) => r.id === entry.reminderId && r.active);
           if (rem) {
             const alreadyDone = logs.some(
               (l) =>
@@ -496,13 +619,14 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                 (l.status === 'TAKEN' || l.status === 'SKIPPED'),
             );
             if (!alreadyDone) {
-              fireAlarm(rem, entry.scheduledTime, `${snoozeKey}-snoozed-${Date.now()}`);
+              fireAlarm(rem, entry.scheduledTime, `${snoozeKey}-snoozed-${currentMs}`);
               return;
             }
           }
         }
       }
 
+      // 2) Check scheduled HH:mm slots in local browser time
       for (const rem of list) {
         if (!rem.active) continue;
         if (rem.startDate && currentDateISO < rem.startDate) continue;
@@ -512,6 +636,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
           if (slotTime !== currentHHMM) continue;
           const triggerKey = `${rem.id}__${currentDateISO}__${slotTime}`;
           if (triggeredKeysRef.current.has(triggerKey)) continue;
+          if (snoozeQueueRef.current.has(triggerKey)) continue;
 
           const existingLog = logs.find(
             (l) =>
@@ -521,12 +646,12 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
           );
           if (existingLog && (existingLog.status === 'TAKEN' || existingLog.status === 'SKIPPED')) {
             triggeredKeysRef.current.add(triggerKey);
-            saveTriggeredSet(triggeredKeysRef.current);
+            saveTriggeredSet(user.id, triggeredKeysRef.current);
             continue;
           }
 
           triggeredKeysRef.current.add(triggerKey);
-          saveTriggeredSet(triggeredKeysRef.current);
+          saveTriggeredSet(user.id, triggeredKeysRef.current);
           fireAlarm(rem, slotTime, triggerKey);
           return;
         }
@@ -534,9 +659,9 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     };
 
     tick();
-    const interval = window.setInterval(tick, 15000);
+    const interval = window.setInterval(tick, 5000);
     return () => window.clearInterval(interval);
-  }, [fireAlarm]);
+  }, [fireAlarm, user.id]);
 
   // Live search medicines from backend
   useEffect(() => {
@@ -749,8 +874,11 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     setRecentSearches([]);
     setCustomPhotos({});
     triggeredKeysRef.current = new Set();
+    snoozeQueueRef.current = new Map();
     try {
       window.localStorage.removeItem(CUSTOM_MED_PHOTOS_KEY);
+      window.localStorage.removeItem(getTriggeredStorageKey(user.id));
+      window.localStorage.removeItem(getSnoozeStorageKey(user.id));
       window.sessionStorage.removeItem(TRIGGERED_STORAGE_KEY);
     } catch {
       // Ignore storage error
@@ -947,64 +1075,170 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   );
 
   const takenCount = timelineSlots.filter((s) => s.log?.status === 'TAKEN').length;
-  const activeRxCount = prescriptions.filter((p) => p.status !== 'REJECTED').length;
+  const activeRxCount = prescriptions.filter((p) => p.status === 'APPROVED').length;
   const adherencePercent =
     timelineSlots.length > 0 ? Math.round((takenCount / timelineSlots.length) * 100) : 0;
 
-  const executeDoseAction = async (
-    reminder: Reminder,
-    scheduledTime: string,
-    status: 'TAKEN' | 'SKIPPED' | 'SNOOZED',
-  ) => {
-    try {
-      const res = await apiFetch<{
-        doseLog: DoseLog;
-        reminder: Reminder;
-        lowStockAlert: boolean;
-      }>(`/api/reminders/${reminder.id}/dose`, {
-        method: 'POST',
-        body: JSON.stringify({
-          status,
-          scheduledDate: todayISO,
-          scheduledTime,
-          snoozeMinutes: activeSnoozeMinutes,
-        }),
-      });
+  const executeDoseAction = useCallback(
+    async (
+      reminder: Reminder,
+      scheduledTime: string,
+      status: 'TAKEN' | 'SKIPPED' | 'SNOOZED',
+      options?: { scheduledDate?: string; snoozeMinutes?: number; triggerAt?: number },
+    ) => {
+      const targetDate = options?.scheduledDate || getLocalDateISO();
+      const snoozeMins = options?.snoozeMinutes || activeSnoozeMinutes;
+      const baseKey = `${reminder.id}__${targetDate}__${scheduledTime}`;
+      const triggerAt = options?.triggerAt ?? Date.now() + snoozeMins * 60 * 1000;
 
-      setDoseLogs((prev) => {
-        const filtered = prev.filter(
-          (l) => !(l.reminderId === reminder.id && l.scheduledTime === scheduledTime && l.scheduledDate === todayISO),
-        );
-        return [...filtered, res.doseLog];
-      });
-      setReminders((prev) => prev.map((r) => (r.id === res.reminder.id ? res.reminder : r)));
-
-      const baseKey = `${reminder.id}__${todayISO}__${scheduledTime}`;
-      if (status === 'TAKEN') {
-        snoozeQueueRef.current.delete(baseKey);
-        showToast(
-          res.lowStockAlert
-            ? `${t.taken}: ${res.reminder.medicineName} (${res.reminder.currentStock} left — ${t.lowStockAlertTitle})`
-            : `${t.taken}: ${res.reminder.medicineName} (${res.reminder.currentStock} left)`,
-        );
-      } else if (status === 'SNOOZED') {
+      // Update local snooze persistence immediately so a reload never drops an active snooze
+      if (status === 'SNOOZED') {
         snoozeQueueRef.current.set(baseKey, {
           reminderId: reminder.id,
+          scheduledDate: targetDate,
           scheduledTime,
-          triggerAt: Date.now() + activeSnoozeMinutes * 60 * 1000,
+          triggerAt,
         });
-        showToast(`${t.snoozed}: ${reminder.medicineName} (${activeSnoozeMinutes} min)`);
+        saveSnoozeMap(user.id, snoozeQueueRef.current);
       } else {
-        snoozeQueueRef.current.delete(baseKey);
-        showToast(`${t.skipped}: ${reminder.medicineName}`);
+        if (snoozeQueueRef.current.delete(baseKey)) {
+          saveSnoozeMap(user.id, snoozeQueueRef.current);
+        }
       }
 
-      const remRefresh = await apiFetch<{ stockLogs: StockLog[] }>(`/api/reminders?date=${todayISO}`);
-      setStockLogs(remRefresh.stockLogs);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to update dose.');
+      try {
+        const res = await apiFetch<{
+          doseLog: DoseLog;
+          reminder: Reminder;
+          lowStockAlert: boolean;
+        }>(`/api/reminders/${reminder.id}/dose`, {
+          method: 'POST',
+          body: JSON.stringify({
+            status,
+            scheduledDate: targetDate,
+            scheduledTime,
+            snoozeMinutes: snoozeMins,
+            snoozeTriggerAt: status === 'SNOOZED' ? triggerAt : undefined,
+          }),
+        });
+
+        setDoseLogs((prev) => {
+          const filtered = prev.filter(
+            (l) =>
+              !(
+                l.reminderId === reminder.id &&
+                l.scheduledTime === scheduledTime &&
+                l.scheduledDate === targetDate
+              ),
+          );
+          return [...filtered, res.doseLog];
+        });
+        setReminders((prev) => prev.map((r) => (r.id === res.reminder.id ? res.reminder : r)));
+
+        if (status === 'TAKEN') {
+          showToast(
+            res.lowStockAlert
+              ? `${t.taken}: ${res.reminder.medicineName} (${res.reminder.currentStock} left — ${t.lowStockAlertTitle})`
+              : `${t.taken}: ${res.reminder.medicineName} (${res.reminder.currentStock} left)`,
+          );
+        } else if (status === 'SNOOZED') {
+          const dueAtLabel = new Date(triggerAt).toLocaleTimeString('en-US', {
+            hour: 'numeric',
+            minute: '2-digit',
+          });
+          showToast(`${t.snoozed}: ${reminder.medicineName} (${snoozeMins} min · until ${dueAtLabel})`);
+        } else {
+          showToast(`${t.skipped}: ${reminder.medicineName}`);
+        }
+
+        const remRefresh = await apiFetch<{ stockLogs: StockLog[] }>(`/api/reminders?date=${targetDate}`);
+        setStockLogs(remRefresh.stockLogs);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to update dose.');
+      }
+    },
+    [activeSnoozeMinutes, user.id, showToast, t.taken, t.lowStockAlertTitle, t.snoozed, t.skipped],
+  );
+
+  // Sync Service Worker notification actions (Snooze / Mark Taken) back to active tab & cold opens
+  useEffect(() => {
+    const applySwAction = (payload: {
+      action?: string;
+      reminderId?: number;
+      scheduledDate?: string;
+      scheduledTime?: string;
+      snoozeMinutes?: number;
+      triggerAt?: number;
+    }) => {
+      if (!payload || !payload.action || !payload.reminderId || !payload.scheduledTime) return;
+      const actionKey = `${payload.action}:${payload.reminderId}:${payload.scheduledTime}:${payload.triggerAt ?? ''}`;
+      if (swActionHandledRef.current === actionKey) return;
+      swActionHandledRef.current = actionKey;
+
+      stopAlarmSound();
+      setActiveAlarm(null);
+
+      const rem = remindersRef.current.find((r) => r.id === payload.reminderId);
+      if (!rem) return;
+
+      if (payload.action === 'snooze') {
+        const mins = Number(payload.snoozeMinutes) || activeSnoozeMinutes;
+        const triggerAt = Number(payload.triggerAt) || Date.now() + mins * 60 * 1000;
+        void executeDoseAction(rem, payload.scheduledTime, 'SNOOZED', {
+          scheduledDate: payload.scheduledDate || getLocalDateISO(),
+          snoozeMinutes: mins,
+          triggerAt,
+        });
+      } else if (payload.action === 'taken') {
+        void executeDoseAction(rem, payload.scheduledTime, 'TAKEN', {
+          scheduledDate: payload.scheduledDate || getLocalDateISO(),
+        });
+      }
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.data && event.data.type === 'MEDIBRIDGE_ALARM_ACTION') {
+        applySwAction(event.data);
+      }
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onMessage);
     }
-  };
+
+    // Also handle cold-open URL params created when a notification was clicked with no tab open
+    if (!loading && reminders.length > 0 && typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const alarmAction = params.get('alarmAction');
+      const remId = Number(params.get('reminderId'));
+      const schedTime = params.get('scheduledTime') || '';
+      if (alarmAction && Number.isInteger(remId) && remId > 0 && schedTime) {
+        applySwAction({
+          action: alarmAction,
+          reminderId: remId,
+          scheduledDate: params.get('scheduledDate') || getLocalDateISO(),
+          scheduledTime: schedTime,
+          snoozeMinutes: Number(params.get('snoozeMinutes')) || activeSnoozeMinutes,
+          triggerAt: Number(params.get('triggerAt')) || undefined,
+        });
+        params.delete('alarmAction');
+        params.delete('reminderId');
+        params.delete('scheduledDate');
+        params.delete('scheduledTime');
+        params.delete('snoozeMinutes');
+        params.delete('triggerAt');
+        const nextQs = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQs ? `?${nextQs}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    }
+
+    return () => {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onMessage);
+      }
+    };
+  }, [loading, reminders.length, executeDoseAction, activeSnoozeMinutes]);
 
   const handleDoseAction = (
     reminder: Reminder,
@@ -1120,6 +1354,34 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   };
 
   const handleQuickOrderPartnerLog = async (rem: Reminder, partnerName: string, url: string) => {
+    if (rem.isRxRequired) {
+      const verified = findVerifiedPrescriptionFor({
+        medicineId: rem.medicineId,
+        name: rem.medicineName,
+      });
+      if (!verified) {
+        handleReminderOrderClick(rem);
+        return;
+      }
+      try {
+        await apiFetch('/api/order-logs', {
+          method: 'POST',
+          body: JSON.stringify({
+            medicineId: rem.medicineId ?? null,
+            medicineName: rem.medicineName,
+            prescriptionId: verified.id,
+            pharmacyPartner: partnerName,
+            redirectUrl: url,
+          }),
+        });
+        const ord = await apiFetch<{ logs: OrderRedirectLog[] }>('/api/order-logs');
+        setOrderLogs(ord.logs);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Verified prescription required before ordering.');
+      }
+      return;
+    }
+
     try {
       await apiFetch('/api/order-logs', {
         method: 'POST',
@@ -1133,7 +1395,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
       const ord = await apiFetch<{ logs: OrderRedirectLog[] }>('/api/order-logs');
       setOrderLogs(ord.logs);
     } catch {
-      // Allow navigation even if logging fails
+      // Non-blocking for OTC
     }
   };
 
@@ -1144,14 +1406,116 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     setTab('search');
   };
 
-  const findValidPrescriptionFor = (med: Medicine): Prescription | undefined => {
-    return prescriptions.find((rx) => rx.medicineId === med.id && rx.status !== 'REJECTED');
+  const rxMatchesTarget = (
+    rx: Prescription,
+    target: { medicineId: number | null; name: string },
+  ): boolean => {
+    if (rx.medicineId !== null && target.medicineId !== null) {
+      return rx.medicineId === target.medicineId;
+    }
+    const snap = (rx.medicineNameSnapshot ?? '').trim().toLowerCase();
+    const targetName = target.name.trim().toLowerCase();
+    if (!snap || !targetName) return false;
+    if (snap === targetName) return true;
+    const snapCore = snap.split(/\s+/)[0] ?? '';
+    const targetCore = targetName.split(/\s+/)[0] ?? '';
+    return snapCore.length >= 4 && targetCore.length >= 4 && snapCore === targetCore;
+  };
+
+  // STRICT: only explicitly verified ('APPROVED') prescriptions unlock ordering & scheduling
+  const findVerifiedPrescriptionFor = (target: {
+    medicineId: number | null;
+    name: string;
+  }): Prescription | undefined => {
+    return prescriptions.find((rx) => rx.status === 'APPROVED' && rxMatchesTarget(rx, target));
+  };
+
+  const findLatestPrescriptionFor = (target: {
+    medicineId: number | null;
+    name: string;
+  }): Prescription | undefined => {
+    return prescriptions.find((rx) => rxMatchesTarget(rx, target));
+  };
+
+  const handleVerifyExistingRx = async (rx: Prescription) => {
+    setVerifyingRxId(rx.id);
+    try {
+      const res = await apiFetch<{ prescription: Prescription }>(`/api/prescriptions/${rx.id}/verify`, {
+        method: 'POST',
+      });
+      setPrescriptions((prev) => prev.map((item) => (item.id === rx.id ? res.prescription : item)));
+      if (res.prescription.status === 'APPROVED') {
+        showToast(`Verified: ${res.prescription.medicineNameSnapshot || res.prescription.fileName}`);
+      } else if (res.prescription.status === 'REJECTED') {
+        showToast(res.prescription.issuedSummary || 'Prescription rejected — please upload a clearer copy.');
+      } else {
+        showToast(res.prescription.issuedSummary || 'Still pending verification.');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to verify prescription right now.');
+    } finally {
+      setVerifyingRxId(null);
+    }
+  };
+
+  const handleReminderOrderClick = (rem: Reminder) => {
+    if (rem.isRxRequired) {
+      const verified = findVerifiedPrescriptionFor({
+        medicineId: rem.medicineId,
+        name: rem.medicineName,
+      });
+      if (!verified) {
+        const latest = findLatestPrescriptionFor({
+          medicineId: rem.medicineId,
+          name: rem.medicineName,
+        });
+        if (latest?.status === 'PENDING') {
+          showToast(`Pending Verification: ${rem.medicineName} ordering is locked until verified.`);
+          setTab('prescriptions');
+          return;
+        }
+        const matchedMed = allMedicines.find((m) => m.id === rem.medicineId);
+        if (matchedMed) {
+          setRxGate({ medicine: matchedMed, intent: 'order' });
+        } else {
+          showToast(`Verified prescription required before ordering ${rem.medicineName}.`);
+          setTab('prescriptions');
+        }
+        return;
+      }
+      setOrderTarget({
+        medicineId: rem.medicineId,
+        medicineName: rem.medicineName,
+        strength: rem.dosage,
+        dosageForm: rem.dosageForm,
+        imageUrl: rem.imageUrl,
+        isRxRequired: true,
+        verifiedPrescriptionId: verified.id,
+        verifiedPrescriptionName: verified.fileName,
+      });
+      return;
+    }
+
+    setOrderTarget({
+      medicineId: rem.medicineId,
+      medicineName: rem.medicineName,
+      strength: rem.dosage,
+      dosageForm: rem.dosageForm,
+      imageUrl: rem.imageUrl,
+      isRxRequired: false,
+    });
   };
 
   const handleMedicineOrderClick = (med: Medicine) => {
     if (med.isRxRequired) {
-      const existingRx = findValidPrescriptionFor(med);
-      if (!existingRx) {
+      const verifiedRx = findVerifiedPrescriptionFor({ medicineId: med.id, name: med.name });
+      if (!verifiedRx) {
+        const latest = findLatestPrescriptionFor({ medicineId: med.id, name: med.name });
+        if (latest?.status === 'PENDING') {
+          showToast(`Pending Verification: ordering for ${med.name} is locked until verified.`);
+          setTab('prescriptions');
+          return;
+        }
         setRxGate({ medicine: med, intent: 'order' });
         return;
       }
@@ -1162,7 +1526,8 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
         dosageForm: med.dosageForm,
         imageUrl: med.imageUrl,
         isRxRequired: true,
-        verifiedPrescriptionName: existingRx.fileName,
+        verifiedPrescriptionId: verifiedRx.id,
+        verifiedPrescriptionName: verifiedRx.fileName,
       });
       return;
     }
@@ -1178,15 +1543,21 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
 
   const handleMedicineScheduleClick = (med: Medicine) => {
     if (med.isRxRequired) {
-      const existingRx = findValidPrescriptionFor(med);
-      if (!existingRx) {
+      const verifiedRx = findVerifiedPrescriptionFor({ medicineId: med.id, name: med.name });
+      if (!verifiedRx) {
+        const latest = findLatestPrescriptionFor({ medicineId: med.id, name: med.name });
+        if (latest?.status === 'PENDING') {
+          showToast(`Pending Verification: verify your prescription before scheduling ${med.name}.`);
+          setTab('prescriptions');
+          return;
+        }
         setRxGate({ medicine: med, intent: 'schedule' });
         return;
       }
       setEditReminder(null);
       setDraftMedicineName(null);
       setPrefillMedicine(med);
-      setPrefillRxId(existingRx.id);
+      setPrefillRxId(verifiedRx.id);
       setAddReminderOpen(true);
       return;
     }
@@ -1202,7 +1573,23 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     const currentGate = rxGate;
     setRxGate(null);
     if (!currentGate) return;
-    showToast(`Prescription uploaded for ${currentGate.medicine.name}.`);
+
+    if (newRx.status !== 'APPROVED') {
+      if (newRx.status === 'PENDING') {
+        showToast(
+          `Uploaded for ${currentGate.medicine.name} — Pending Verification. Ordering stays locked until verified.`,
+        );
+      } else {
+        showToast(
+          newRx.issuedSummary ||
+            `Prescription rejected for ${currentGate.medicine.name}. Please upload a valid, clear photo.`,
+        );
+      }
+      setTab('prescriptions');
+      return;
+    }
+
+    showToast(`Prescription verified for ${currentGate.medicine.name}.`);
     if (currentGate.intent === 'order') {
       setOrderTarget({
         medicineId: currentGate.medicine.id,
@@ -1211,6 +1598,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
         dosageForm: currentGate.medicine.dosageForm,
         imageUrl: currentGate.medicine.imageUrl,
         isRxRequired: true,
+        verifiedPrescriptionId: newRx.id,
         verifiedPrescriptionName: newRx.fileName,
       });
     } else {
@@ -1555,46 +1943,54 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                   </button>
                 </div>
                 <div className="grid grid-cols-3 gap-1.5">
-                  <a
-                    href={apollo.buildUrl(rem.medicineName)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() =>
-                      void handleQuickOrderPartnerLog(rem, apollo.name, apollo.buildUrl(rem.medicineName))
-                    }
-                    className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:border-teal-400 hover:bg-teal-50 hover:text-teal-800 transition-colors"
-                  >
-                    <span>Apollo</span>
-                    <ArrowUpRight className="h-3 w-3 shrink-0" />
-                  </a>
-                  <a
-                    href={onemg.buildUrl(rem.medicineName)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() =>
-                      void handleQuickOrderPartnerLog(rem, onemg.name, onemg.buildUrl(rem.medicineName))
-                    }
-                    className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:border-teal-400 hover:bg-teal-50 hover:text-teal-800 transition-colors"
-                  >
-                    <span>1mg</span>
-                    <ArrowUpRight className="h-3 w-3 shrink-0" />
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setOrderTarget({
-                        medicineId: rem.medicineId,
-                        medicineName: rem.medicineName,
-                        strength: rem.dosage,
-                        dosageForm: rem.dosageForm,
-                        imageUrl: rem.imageUrl,
-                        isRxRequired: rem.isRxRequired,
-                      })
-                    }
-                    className="rounded-md bg-amber-700 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-800 transition-colors cursor-pointer"
-                  >
-                    {t.refill}
-                  </button>
+                  {rem.isRxRequired &&
+                  !findVerifiedPrescriptionFor({
+                    medicineId: rem.medicineId,
+                    name: rem.medicineName,
+                  }) ? (
+                    <button
+                      type="button"
+                      onClick={() => handleReminderOrderClick(rem)}
+                      className="col-span-3 inline-flex items-center justify-center gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer"
+                    >
+                      <Lock className="h-3 w-3 shrink-0" />
+                      <span>Verify Rx to Order Refill</span>
+                    </button>
+                  ) : (
+                    <>
+                      <a
+                        href={apollo.buildUrl(rem.medicineName)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() =>
+                          void handleQuickOrderPartnerLog(rem, apollo.name, apollo.buildUrl(rem.medicineName))
+                        }
+                        className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:border-teal-400 hover:bg-teal-50 hover:text-teal-800 transition-colors"
+                      >
+                        <span>Apollo</span>
+                        <ArrowUpRight className="h-3 w-3 shrink-0" />
+                      </a>
+                      <a
+                        href={onemg.buildUrl(rem.medicineName)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() =>
+                          void handleQuickOrderPartnerLog(rem, onemg.name, onemg.buildUrl(rem.medicineName))
+                        }
+                        className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:border-teal-400 hover:bg-teal-50 hover:text-teal-800 transition-colors"
+                      >
+                        <span>1mg</span>
+                        <ArrowUpRight className="h-3 w-3 shrink-0" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleReminderOrderClick(rem)}
+                        className="rounded-md bg-amber-700 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-800 transition-colors cursor-pointer"
+                      >
+                        {t.refill}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             );
@@ -1846,20 +2242,12 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
           })}
         </nav>
 
-        {/* Test Alarm & Language */}
-        <div className="mx-3 mb-3 rounded-xl bg-[#143B34] border border-white/10 p-3 space-y-2.5">
+        {/* Language selector */}
+        <div className="mx-3 mb-3 rounded-xl bg-[#143B34] border border-white/10 p-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-[#A9C4BD]">{t.language}</span>
             <LanguageSwitcher value={language} onChange={setLanguage} compact />
           </div>
-          <button
-            type="button"
-            onClick={handleTestAlarm}
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#1F4F46] hover:bg-[#276156] px-3 py-1.5 text-xs font-semibold text-emerald-50 transition-colors cursor-pointer"
-          >
-            <Volume2 className="h-3.5 w-3.5 text-[#39D089]" />
-            <span>{t.testAlarm}</span>
-          </button>
         </div>
 
         {/* Bottom User Profile */}
@@ -1951,17 +2339,6 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                 <span className="text-xs text-slate-600">{t.language}</span>
                 <LanguageSwitcher value={language} onChange={setLanguage} compact />
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileNavOpen(false);
-                  void handleTestAlarm();
-                }}
-                className="w-full flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                <Volume2 className="h-3.5 w-3.5 text-teal-700" />
-                <span>{t.testAlarm}</span>
-              </button>
               <button
                 type="button"
                 onClick={onSignOut}
@@ -2101,14 +2478,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                 onClick={() => {
                   const first = lowStockReminders[0];
                   if (!first) return;
-                  setOrderTarget({
-                    medicineId: first.medicineId,
-                    medicineName: first.medicineName,
-                    dosageForm: first.dosageForm,
-                    strength: first.dosage,
-                    imageUrl: first.imageUrl,
-                    isRxRequired: first.isRxRequired,
-                  });
+                  handleReminderOrderClick(first);
                 }}
                 className="shrink-0 rounded-lg bg-amber-700 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-800 transition-colors whitespace-nowrap cursor-pointer shadow-sm"
               >
@@ -2426,16 +2796,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                           </div>
                           <button
                             type="button"
-                            onClick={() =>
-                              setOrderTarget({
-                                medicineId: urgentReorder.reminder.medicineId,
-                                medicineName: urgentReorder.reminder.medicineName,
-                                strength: urgentReorder.reminder.dosage,
-                                dosageForm: urgentReorder.reminder.dosageForm,
-                                imageUrl: urgentReorder.reminder.imageUrl,
-                                isRxRequired: urgentReorder.reminder.isRxRequired,
-                              })
-                            }
+                            onClick={() => handleReminderOrderClick(urgentReorder.reminder)}
                             className="w-full rounded-full bg-[#28A46B] hover:bg-[#1F8B59] px-4 py-2 text-xs font-semibold text-white transition-colors shadow-sm cursor-pointer"
                           >
                             Reorder {urgentReorder.reminder.totalQuantity || 30} units
@@ -2725,8 +3086,15 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
                   {medicines.map((med) => {
-                    const verifiedRx = med.isRxRequired ? findValidPrescriptionFor(med) : undefined;
-                    const rxPreVerified = Boolean(verifiedRx) || Boolean(rxScanResult?.verified);
+                    const verifiedRx = med.isRxRequired
+                      ? findVerifiedPrescriptionFor({ medicineId: med.id, name: med.name })
+                      : undefined;
+                    const latestRx = med.isRxRequired
+                      ? findLatestPrescriptionFor({ medicineId: med.id, name: med.name })
+                      : undefined;
+                    const isPendingRx = med.isRxRequired && !verifiedRx && latestRx?.status === 'PENDING';
+                    const isRejectedRx = med.isRxRequired && !verifiedRx && latestRx?.status === 'REJECTED';
+                    const rxVerified = Boolean(verifiedRx);
                     const displayImg = customPhotos[med.id] ?? med.imageUrl;
                     const cond = getMedicineConditions(med, language);
                     const plainLimit = getPlainDosageLimit(med, language);
@@ -2749,15 +3117,25 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                           <div className="flex items-center justify-between gap-2 text-xs">
                             <span className="text-slate-500 truncate">{med.category}</span>
                             {med.isRxRequired ? (
-                              rxPreVerified ? (
+                              rxVerified ? (
                                 <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
                                   <CheckCircle2 className="h-3 w-3" />
                                   <span>Rx Verified</span>
                                 </span>
+                              ) : isPendingRx ? (
+                                <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                                  <Hourglass className="h-3 w-3" />
+                                  <span>Pending Verification</span>
+                                </span>
+                              ) : isRejectedRx ? (
+                                <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-red-50 border border-red-200 px-2 py-0.5 text-[10px] font-bold text-red-700">
+                                  <XCircle className="h-3 w-3" />
+                                  <span>Rx Rejected</span>
+                                </span>
                               ) : (
                                 <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-800">
                                   <FileScan className="h-3 w-3" />
-                                  <span>Prescription Required to Order</span>
+                                  <span>Prescription Required</span>
                                 </span>
                               )
                             ) : (
@@ -2792,6 +3170,15 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
 
                           <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
                             <span className="text-[11px] text-slate-400 truncate">{med.manufacturer}</span>
+                            {isPendingRx && (
+                              <button
+                                type="button"
+                                onClick={() => setTab('prescriptions')}
+                                className="text-[10px] font-semibold text-amber-800 hover:underline cursor-pointer"
+                              >
+                                Review Rx
+                              </button>
+                            )}
                           </div>
 
                           <div className="mt-3 grid grid-cols-2 gap-2">
@@ -2802,20 +3189,37 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                             >
                               {t.addToSchedule}
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => handleMedicineOrderClick(med)}
-                              className={`inline-flex items-center justify-center gap-1 rounded-xl px-2.5 py-2 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap ${
-                                med.isRxRequired && !rxPreVerified
-                                  ? 'bg-amber-600 hover:bg-amber-700'
-                                  : 'bg-[#0D9488] hover:bg-teal-700'
-                              }`}
-                            >
-                              <span className="truncate">
-                                {med.isRxRequired && !rxPreVerified ? 'Order (Rx)' : t.orderOnline}
-                              </span>
-                              <ArrowUpRight className="h-3 w-3 shrink-0" />
-                            </button>
+                            {isPendingRx ? (
+                              <button
+                                type="button"
+                                disabled
+                                className="inline-flex items-center justify-center gap-1 rounded-xl bg-slate-200 px-2.5 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed whitespace-nowrap"
+                              >
+                                <Lock className="h-3 w-3 shrink-0" />
+                                <span className="truncate">Order Locked</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleMedicineOrderClick(med)}
+                                className={`inline-flex items-center justify-center gap-1 rounded-xl px-2.5 py-2 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap ${
+                                  med.isRxRequired && !rxVerified
+                                    ? isRejectedRx
+                                      ? 'bg-red-600 hover:bg-red-700'
+                                      : 'bg-amber-600 hover:bg-amber-700'
+                                    : 'bg-[#0D9488] hover:bg-teal-700'
+                                }`}
+                              >
+                                <span className="truncate">
+                                  {med.isRxRequired && !rxVerified
+                                    ? isRejectedRx
+                                      ? 'Re-upload Rx'
+                                      : 'Verify Rx to Order'
+                                    : t.orderOnline}
+                                </span>
+                                <ArrowUpRight className="h-3 w-3 shrink-0" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       </article>
@@ -2942,16 +3346,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setOrderTarget({
-                                        medicineId: r.medicineId,
-                                        medicineName: r.medicineName,
-                                        strength: r.dosage,
-                                        dosageForm: r.dosageForm,
-                                        imageUrl: r.imageUrl,
-                                        isRxRequired: r.isRxRequired,
-                                      })
-                                    }
+                                    onClick={() => handleReminderOrderClick(r)}
                                     className="rounded-md bg-teal-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer whitespace-nowrap"
                                   >
                                     {t.refill}
@@ -3067,15 +3462,41 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                               {rx.status === 'APPROVED' && <CheckCircle2 className="h-3.5 w-3.5" />}
                               {rx.status === 'REJECTED' && <XCircle className="h-3.5 w-3.5" />}
                               {rx.status === 'PENDING' && <Hourglass className="h-3.5 w-3.5" />}
-                              <span>{rx.status}</span>
+                              <span>
+                                {rx.status === 'APPROVED'
+                                  ? 'Verified'
+                                  : rx.status === 'PENDING'
+                                    ? 'Pending Verification'
+                                    : 'Rejected'}
+                              </span>
                             </span>
                           </div>
                           <p className="mt-0.5 text-xs text-slate-500 truncate">
                             {rx.fileName} · {(rx.fileSize / 1024).toFixed(1)} KB · {formatDateShort(rx.createdAt)}
                           </p>
+                          {(rx.issuedSummary || rx.doctorNotes) && (
+                            <p
+                              className={`mt-1 text-[11px] leading-snug ${
+                                rx.status === 'REJECTED' ? 'text-red-600' : 'text-slate-600'
+                              }`}
+                            >
+                              {rx.issuedSummary || rx.doctorNotes}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
+                        {rx.status === 'PENDING' && rx.fileMimeType.startsWith('image/') && (
+                          <button
+                            type="button"
+                            disabled={verifyingRxId === rx.id}
+                            onClick={() => void handleVerifyExistingRx(rx)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${verifyingRxId === rx.id ? 'animate-spin' : ''}`} />
+                            <span>{verifyingRxId === rx.id ? 'Verifying…' : 'Verify Now'}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setPreviewRx(rx)}
@@ -3333,6 +3754,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
       {/* Modals & Drawers */}
       <DoseAlarmModal
         alarm={activeAlarm}
+        snoozeMinutes={activeSnoozeMinutes}
         onMarkTaken={handleAlarmMarkTaken}
         onSnooze={handleAlarmSnooze}
         onDismiss={handleAlarmDismiss}

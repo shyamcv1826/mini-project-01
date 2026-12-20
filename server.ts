@@ -197,6 +197,240 @@ function isValidTimeHHMM(value: unknown): value is string {
   return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
+function formatLocalDateISO(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatLocalTime12h(date: Date): string {
+  return date.toLocaleTimeString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function rxMatchesMedicine(
+  rx: { medicineId: number | null; medicineNameSnapshot: string | null },
+  target: { medicineId: number | null; medicineName: string },
+): boolean {
+  if (rx.medicineId !== null && target.medicineId !== null) {
+    return rx.medicineId === target.medicineId;
+  }
+  const snap = (rx.medicineNameSnapshot ?? '').trim().toLowerCase();
+  const targetName = target.medicineName.trim().toLowerCase();
+  if (!snap || !targetName) return false;
+  if (snap === targetName) return true;
+  // Compare stripped core token (e.g. "amoxicillin" inside "Amoxicillin 500mg")
+  const snapCore = snap.split(/\s+/)[0] ?? '';
+  const targetCore = targetName.split(/\s+/)[0] ?? '';
+  return snapCore.length >= 4 && targetCore.length >= 4 && snapCore === targetCore;
+}
+
+interface PrescriptionVerificationOutcome {
+  status: 'APPROVED' | 'PENDING' | 'REJECTED';
+  issuedSummary: string;
+  doctorNotes: string;
+  reviewedAt: Date | null;
+}
+
+async function verifyPrescriptionDocument(
+  fileMimeType: string,
+  fileDataUrl: string,
+  expectedMedicineName: string | null,
+): Promise<PrescriptionVerificationOutcome> {
+  // Non-image PDFs require manual/pharmacist review; never auto-approve PDFs without visual verification
+  if (fileMimeType === 'application/pdf') {
+    return {
+      status: 'PENDING',
+      issuedSummary: 'PDF uploaded — awaiting manual verification',
+      doctorNotes:
+        'Ordering remains locked until this PDF prescription is explicitly verified. Upload a clear JPG/PNG photo for instant automated verification.',
+      reviewedAt: null,
+    };
+  }
+
+  if (!process.env['GEMINI_API_KEY']) {
+    return {
+      status: 'PENDING',
+      issuedSummary: 'Uploaded — automated verification unavailable',
+      doctorNotes:
+        'Verification service is currently unavailable. Ordering remains locked until this prescription is verified.',
+      reviewedAt: null,
+    };
+  }
+
+  const parsed = parseImageDataUrl(fileDataUrl);
+  if (!parsed) {
+    return {
+      status: 'REJECTED',
+      issuedSummary: 'Invalid prescription image format',
+      doctorNotes: 'Please upload a valid JPG, PNG, or WebP photo of your prescription.',
+      reviewedAt: new Date(),
+    };
+  }
+
+  const medClause = expectedMedicineName
+    ? ` Also check whether the prescription plausibly lists or relates to "${expectedMedicineName}" (including its generic/salt name or brand alias). If it clearly belongs to a completely different unrelated drug, set matchesExpectedMedicine=false.`
+    : ' Set matchesExpectedMedicine=true if no specific medicine name is requested.';
+
+  try {
+    const interaction = await geminiClient.interactions.create({
+      model: 'gemini-helium',
+      store: false,
+      system_instruction:
+        'You are a strict medical prescription verification checker. Mark isRealPrescription=true ONLY if the image visibly looks like a genuine medical prescription (doctor/clinic letterhead or signature, patient details, Rx symbol, or medication list with dosage instructions). Reject blank pages, selfies, random objects, food, memes, screenshots of unrelated pages, or doodles. Mark isClearlyReadable=true ONLY if the text and medicine names are legible (not severely blurry, dark, or cropped). Mark isExpired=true ONLY if a clearly visible date/validity clearly shows the prescription is expired (older than 6 months for routine Rx). Never guess or auto-approve unclear images.' +
+        medClause,
+      input: [
+        {
+          type: 'image',
+          mime_type: parsed.mimeType,
+          data: parsed.base64,
+        },
+        {
+          type: 'text',
+          text: `Verify this prescription image strictly. Current local date: ${formatLocalDateISO()}. Expected medicine: ${expectedMedicineName || 'Any valid Rx medicine'}.`,
+        },
+      ],
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            isRealPrescription: { type: 'boolean' },
+            isClearlyReadable: { type: 'boolean' },
+            isExpired: { type: 'boolean' },
+            matchesExpectedMedicine: { type: 'boolean' },
+            detectedMedicines: { type: 'array', items: { type: 'string' } },
+            summary: { type: 'string' },
+            warningReason: { type: 'string' },
+          },
+          required: [
+            'isRealPrescription',
+            'isClearlyReadable',
+            'isExpired',
+            'matchesExpectedMedicine',
+            'detectedMedicines',
+            'summary',
+            'warningReason',
+          ],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim() || '{}';
+    const result = JSON.parse(rawText) as {
+      isRealPrescription?: boolean;
+      isClearlyReadable?: boolean;
+      isExpired?: boolean;
+      matchesExpectedMedicine?: boolean;
+      detectedMedicines?: string[];
+      summary?: string;
+      warningReason?: string;
+    };
+
+    const isReal = Boolean(result.isRealPrescription);
+    const isReadable = Boolean(result.isClearlyReadable);
+    const isExpired = Boolean(result.isExpired);
+    const matchesExpected = expectedMedicineName ? Boolean(result.matchesExpectedMedicine) : true;
+    const summaryText = typeof result.summary === 'string' ? result.summary.trim().slice(0, 240) : '';
+    const warningText = typeof result.warningReason === 'string' ? result.warningReason.trim().slice(0, 240) : '';
+    const detectedList = Array.isArray(result.detectedMedicines)
+      ? result.detectedMedicines.filter((s): s is string => typeof s === 'string').slice(0, 8)
+      : [];
+
+    if (!isReal) {
+      return {
+        status: 'REJECTED',
+        issuedSummary: 'Not recognized as a valid prescription',
+        doctorNotes:
+          warningText || 'Upload a clear photo showing doctor/clinic details, Rx details, and medicine list.',
+        reviewedAt: new Date(),
+      };
+    }
+    if (!isReadable) {
+      return {
+        status: 'REJECTED',
+        issuedSummary: 'Prescription photo is unclear or unreadable',
+        doctorNotes:
+          warningText || 'Retake the photo in bright light with the full prescription in sharp focus.',
+        reviewedAt: new Date(),
+      };
+    }
+    if (isExpired) {
+      return {
+        status: 'REJECTED',
+        issuedSummary: 'Prescription appears expired',
+        doctorNotes:
+          warningText || 'Please upload a current prescription issued within the valid period.',
+        reviewedAt: new Date(),
+      };
+    }
+    if (!matchesExpected) {
+      return {
+        status: 'REJECTED',
+        issuedSummary: expectedMedicineName
+          ? `Prescription does not appear to cover ${expectedMedicineName}`
+          : 'Medicine mismatch detected',
+        doctorNotes:
+          warningText ||
+          (detectedList.length > 0
+            ? `Detected on Rx: ${detectedList.join(', ')}. Upload a prescription covering ${expectedMedicineName}.`
+            : `Please upload a prescription that includes ${expectedMedicineName}.`),
+        reviewedAt: new Date(),
+      };
+    }
+
+    return {
+      status: 'APPROVED',
+      issuedSummary:
+        summaryText ||
+        (detectedList.length > 0
+          ? `Verified · Detected: ${detectedList.join(', ')}`
+          : 'Verified readable medical prescription'),
+      doctorNotes:
+        detectedList.length > 0
+          ? `Verified for ordering. Detected medicines: ${detectedList.join(', ')}.`
+          : 'Verified as a valid, readable prescription.',
+      reviewedAt: new Date(),
+    };
+  } catch (err) {
+    console.error('Automated prescription verification error:', err);
+    return {
+      status: 'PENDING',
+      issuedSummary: 'Verification check paused — retry required',
+      doctorNotes:
+        'Could not complete instant verification right now. Ordering stays locked until verification succeeds.',
+      reviewedAt: null,
+    };
+  }
+}
+
+async function resolveMedicineForOrder(
+  medicineId: number | null,
+  medicineName: string,
+): Promise<(typeof medicines.$inferSelect) | null> {
+  if (medicineId && Number.isInteger(medicineId) && medicineId > 0) {
+    const [byId] = await withDbRetry(() =>
+      db.select().from(medicines).where(eq(medicines.id, medicineId)).limit(1),
+    );
+    if (byId) return byId;
+  }
+  const trimmed = medicineName.trim();
+  if (!trimmed) return null;
+  const [byExact] = await withDbRetry(() =>
+    db.select().from(medicines).where(ilike(medicines.name, trimmed)).limit(1),
+  );
+  if (byExact) return byExact;
+
+  // Match against full catalog so shortened names (e.g. "Amoxicillin" vs "Amoxicillin 500mg") cannot bypass Rx gating
+  const allCatalog = await withDbRetry(() => db.select().from(medicines));
+  const matches = matchMedicines(trimmed, allCatalog, { minScore: 60, maxResults: 1 });
+  return matches[0]?.medicine ?? null;
+}
+
 const ALLOWED_RX_MIMES = new Set(['application/pdf', 'image/jpeg', 'image/png']);
 const MAX_RX_FILE_BYTES = 2 * 1024 * 1024; // 2MB
 
@@ -855,7 +1089,7 @@ async function startServer() {
   app.get('/api/reminders', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
     try {
       const patientId = req.auth!.userId!;
-      const dateParam = isValidDateISO(req.query['date']) ? req.query['date'] : new Date().toISOString().slice(0, 10);
+      const dateParam = isValidDateISO(req.query['date']) ? req.query['date'] : formatLocalDateISO();
 
       const reminderRows = await db
         .select()
@@ -911,7 +1145,7 @@ async function startServer() {
       const scheduledTimes = Array.isArray(body.scheduledTimes)
         ? body.scheduledTimes.filter(isValidTimeHHMM)
         : ['08:00'];
-      const startDate = isValidDateISO(body.startDate) ? body.startDate : new Date().toISOString().slice(0, 10);
+      const startDate = isValidDateISO(body.startDate) ? body.startDate : formatLocalDateISO();
       const endDate = isValidDateISO(body.endDate) ? body.endDate : null;
       const expiryDate = isValidDateISO(body.expiryDate) ? body.expiryDate : null;
       const maxDailyDosage =
@@ -956,11 +1190,11 @@ async function startServer() {
         }
       }
 
-      // Mandatory Prescription Gate enforced server-side for Rx medicines
+      // Mandatory Prescription Gate enforced server-side for Rx medicines (strictly APPROVED / Verified only)
       if (isRxRequired) {
         if (!prescriptionId) {
-          res.status(400).json({
-            error: 'A valid prescription must be uploaded before scheduling this Rx medicine.',
+          res.status(403).json({
+            error: 'A verified prescription is required before scheduling this Rx medicine.',
           });
           return;
         }
@@ -970,9 +1204,24 @@ async function startServer() {
           .where(and(eq(prescriptions.id, prescriptionId), eq(prescriptions.patientId, patientId)))
           .limit(1);
 
-        if (!rx || rx.status === 'REJECTED') {
+        if (!rx) {
           res.status(403).json({
-            error: 'A valid non-rejected prescription belonging to your account is required.',
+            error: 'Selected prescription was not found on your account.',
+          });
+          return;
+        }
+        if (rx.status !== 'APPROVED') {
+          res.status(403).json({
+            error:
+              rx.status === 'PENDING'
+                ? 'This prescription is still pending verification. Verify it before scheduling this Rx medicine.'
+                : 'This prescription was rejected. Please upload a clear, valid prescription.',
+          });
+          return;
+        }
+        if (!rxMatchesMedicine(rx, { medicineId, medicineName })) {
+          res.status(403).json({
+            error: 'The selected prescription does not match this Rx medicine.',
           });
           return;
         }
@@ -1187,7 +1436,7 @@ async function startServer() {
       const status = req.body?.status;
       const scheduledDate = isValidDateISO(req.body?.scheduledDate)
         ? req.body.scheduledDate
-        : new Date().toISOString().slice(0, 10);
+        : formatLocalDateISO();
       const scheduledTime = isValidTimeHHMM(req.body?.scheduledTime) ? req.body.scheduledTime : '08:00';
 
       if (!['TAKEN', 'SKIPPED', 'SNOOZED'].includes(status)) {
@@ -1223,15 +1472,15 @@ async function startServer() {
       const snoozeMinutes =
         Number.isFinite(rawSnooze) && rawSnooze >= 1 && rawSnooze <= 120
           ? Math.floor(rawSnooze)
-          : 10;
+          : 15;
 
-      const snoozedUntil =
-        status === 'SNOOZED'
-          ? new Date(Date.now() + snoozeMinutes * 60 * 1000).toLocaleTimeString('en-US', {
-              hour: 'numeric',
-              minute: '2-digit',
-            })
-          : null;
+      const rawTriggerAt = Number(req.body?.snoozeTriggerAt);
+      const targetMs =
+        Number.isFinite(rawTriggerAt) && rawTriggerAt > Date.now()
+          ? rawTriggerAt
+          : Date.now() + snoozeMinutes * 60 * 1000;
+
+      const snoozedUntil = status === 'SNOOZED' ? formatLocalTime12h(new Date(targetMs)) : null;
 
       let logRow;
       if (prevLog) {
@@ -1379,6 +1628,9 @@ async function startServer() {
 
       const resolvedDoctorId = doctorId ?? profile?.assignedDoctorId ?? null;
 
+      // Fast server-side document verification (never auto-approves PDFs, blank, unclear, expired, or mismatched uploads)
+      const verification = await verifyPrescriptionDocument(fileMimeType, fileDataUrl, medicineNameSnapshot);
+
       const [inserted] = await db
         .insert(prescriptions)
         .values({
@@ -1390,7 +1642,10 @@ async function startServer() {
           fileMimeType,
           fileSize,
           fileDataUrl,
-          status: 'PENDING',
+          status: verification.status,
+          issuedSummary: verification.issuedSummary,
+          doctorNotes: verification.doctorNotes,
+          reviewedAt: verification.reviewedAt,
         })
         .returning();
 
@@ -1398,6 +1653,56 @@ async function startServer() {
     } catch (error) {
       console.error('Failed to upload prescription:', error);
       res.status(500).json({ error: 'Unable to upload prescription.' });
+    }
+  });
+
+  // Re-run fast server-side verification on an existing owned prescription
+  app.post('/api/prescriptions/:id/verify', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
+    try {
+      const patientId = req.auth!.userId!;
+      const id = Number(req.params['id']);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid prescription ID.' });
+        return;
+      }
+
+      const [existing] = await db
+        .select()
+        .from(prescriptions)
+        .where(and(eq(prescriptions.id, id), eq(prescriptions.patientId, patientId)))
+        .limit(1);
+
+      if (!existing) {
+        res.status(404).json({ error: 'Prescription not found.' });
+        return;
+      }
+
+      if (existing.status === 'APPROVED') {
+        res.json({ prescription: existing });
+        return;
+      }
+
+      const verification = await verifyPrescriptionDocument(
+        existing.fileMimeType,
+        existing.fileDataUrl,
+        existing.medicineNameSnapshot,
+      );
+
+      const [updated] = await db
+        .update(prescriptions)
+        .set({
+          status: verification.status,
+          issuedSummary: verification.issuedSummary,
+          doctorNotes: verification.doctorNotes,
+          reviewedAt: verification.reviewedAt,
+        })
+        .where(and(eq(prescriptions.id, id), eq(prescriptions.patientId, patientId)))
+        .returning();
+
+      res.json({ prescription: updated });
+    } catch (error) {
+      console.error('Failed to verify prescription:', error);
+      res.status(500).json({ error: 'Unable to verify prescription right now.' });
     }
   });
 
@@ -1451,25 +1756,162 @@ async function startServer() {
     }
   });
 
+  // Server-side order eligibility check (prevents stale/client-side Rx gate bypass)
+  app.get('/api/orders/eligibility', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
+    try {
+      await ensureSeeded();
+      const patientId = req.auth!.userId!;
+      const medicineId = req.query['medicineId'] ? Number(req.query['medicineId']) : null;
+      const medicineName = typeof req.query['medicineName'] === 'string' ? req.query['medicineName'].trim() : '';
+      const prescriptionId = req.query['prescriptionId'] ? Number(req.query['prescriptionId']) : null;
+
+      const resolvedMed = await resolveMedicineForOrder(medicineId, medicineName);
+      if (!resolvedMed || !resolvedMed.isRxRequired) {
+        res.json({ eligible: true, isRxRequired: false, prescription: null, reason: null });
+        return;
+      }
+
+      const patientRxRows = await db
+        .select({
+          id: prescriptions.id,
+          medicineId: prescriptions.medicineId,
+          medicineNameSnapshot: prescriptions.medicineNameSnapshot,
+          fileName: prescriptions.fileName,
+          status: prescriptions.status,
+          doctorNotes: prescriptions.doctorNotes,
+        })
+        .from(prescriptions)
+        .where(eq(prescriptions.patientId, patientId))
+        .orderBy(desc(prescriptions.createdAt));
+
+      const matchingApproved = patientRxRows.find(
+        (rx) =>
+          rx.status === 'APPROVED' &&
+          (!prescriptionId || rx.id === prescriptionId) &&
+          rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
+      );
+
+      if (matchingApproved) {
+        res.json({
+          eligible: true,
+          isRxRequired: true,
+          prescription: {
+            id: matchingApproved.id,
+            fileName: matchingApproved.fileName,
+            status: matchingApproved.status,
+          },
+          reason: null,
+        });
+        return;
+      }
+
+      const matchingPending = patientRxRows.find(
+        (rx) =>
+          rx.status === 'PENDING' &&
+          rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
+      );
+      const matchingRejected = patientRxRows.find(
+        (rx) =>
+          rx.status === 'REJECTED' &&
+          rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
+      );
+
+      res.json({
+        eligible: false,
+        isRxRequired: true,
+        prescription: matchingPending
+          ? { id: matchingPending.id, fileName: matchingPending.fileName, status: matchingPending.status }
+          : matchingRejected
+            ? { id: matchingRejected.id, fileName: matchingRejected.fileName, status: matchingRejected.status }
+            : null,
+        reason: matchingPending
+          ? 'Your uploaded prescription is still Pending Verification. Ordering is locked until verified.'
+          : matchingRejected
+            ? matchingRejected.doctorNotes || 'Your prescription was rejected. Please upload a valid, clear prescription.'
+            : `A verified prescription for ${resolvedMed.name} is required before ordering.`,
+      });
+    } catch (error) {
+      console.error('Failed to check order eligibility:', error);
+      res.status(500).json({ error: 'Unable to verify order eligibility right now.' });
+    }
+  });
+
   app.post('/api/order-logs', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
     try {
+      await ensureSeeded();
       const patientId = req.auth!.userId!;
       const medicineName = typeof req.body?.medicineName === 'string' ? req.body.medicineName.trim().slice(0, 120) : '';
       const pharmacyPartner =
         typeof req.body?.pharmacyPartner === 'string' ? req.body.pharmacyPartner.trim().slice(0, 80) : '';
       const redirectUrl = typeof req.body?.redirectUrl === 'string' ? req.body.redirectUrl.trim() : '';
       const medicineId = req.body?.medicineId ? Number(req.body.medicineId) : null;
+      const prescriptionId = req.body?.prescriptionId ? Number(req.body.prescriptionId) : null;
 
       if (!medicineName || !pharmacyPartner || !isValidPharmacyUrl(redirectUrl)) {
         res.status(400).json({ error: 'Valid medicine name, partner, and pharmacy URL are required.' });
         return;
       }
 
+      // Mandatory server-side Rx verification gate for every order log
+      const resolvedMed = await resolveMedicineForOrder(medicineId, medicineName);
+      if (resolvedMed?.isRxRequired) {
+        const patientRxRows = await db
+          .select({
+            id: prescriptions.id,
+            patientId: prescriptions.patientId,
+            medicineId: prescriptions.medicineId,
+            medicineNameSnapshot: prescriptions.medicineNameSnapshot,
+            status: prescriptions.status,
+          })
+          .from(prescriptions)
+          .where(eq(prescriptions.patientId, patientId))
+          .orderBy(desc(prescriptions.createdAt));
+
+        const candidate = prescriptionId
+          ? patientRxRows.find((rx) => rx.id === prescriptionId)
+          : patientRxRows.find(
+              (rx) =>
+                rx.status === 'APPROVED' &&
+                rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
+            );
+
+        if (!candidate) {
+          const pendingMatch = patientRxRows.find(
+            (rx) =>
+              rx.status === 'PENDING' &&
+              rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
+          );
+          res.status(403).json({
+            error: pendingMatch
+              ? `Ordering locked: your prescription for ${resolvedMed.name} is still Pending Verification.`
+              : `Ordering locked: a verified prescription for ${resolvedMed.name} is required.`,
+          });
+          return;
+        }
+
+        if (candidate.status !== 'APPROVED') {
+          res.status(403).json({
+            error:
+              candidate.status === 'PENDING'
+                ? 'Ordering locked: this prescription is still Pending Verification.'
+                : 'Ordering locked: this prescription was rejected. Please upload a valid, clear prescription.',
+          });
+          return;
+        }
+
+        if (!rxMatchesMedicine(candidate, { medicineId: resolvedMed.id, medicineName: resolvedMed.name })) {
+          res.status(403).json({
+            error: `Ordering locked: the attached prescription does not match ${resolvedMed.name}.`,
+          });
+          return;
+        }
+      }
+
       const [inserted] = await db
         .insert(orderRedirectLogs)
         .values({
           patientId,
-          medicineId,
+          medicineId: resolvedMed?.id ?? medicineId,
           medicineName,
           pharmacyPartner,
           redirectUrl,

@@ -22,7 +22,7 @@ const RECENT_SEARCHES_KEY = 'medibridge_recent_searches_v1';
 export const DEFAULT_NOTIF_PREFS: NotificationPrefs = {
   soundEnabled: true,
   tone: 'calm',
-  snoozeMinutes: 10,
+  snoozeMinutes: 15,
   quietHoursEnabled: false,
   quietStart: '22:30',
   quietEnd: '06:30',
@@ -43,7 +43,7 @@ export function loadNotifPrefs(): NotificationPrefs {
     return {
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
       tone: parsed.tone === 'pulse' || parsed.tone === 'bell' || parsed.tone === 'calm' ? parsed.tone : 'calm',
-      snoozeMinutes: [5, 10, 15, 30].includes(Number(parsed.snoozeMinutes)) ? Number(parsed.snoozeMinutes) : 10,
+      snoozeMinutes: [5, 10, 15, 30].includes(Number(parsed.snoozeMinutes)) ? Number(parsed.snoozeMinutes) : 15,
       quietHoursEnabled: Boolean(parsed.quietHoursEnabled),
       quietStart: typeof parsed.quietStart === 'string' && /^\d{2}:\d{2}$/.test(parsed.quietStart) ? parsed.quietStart : '22:30',
       quietEnd: typeof parsed.quietEnd === 'string' && /^\d{2}:\d{2}$/.test(parsed.quietEnd) ? parsed.quietEnd : '06:30',
