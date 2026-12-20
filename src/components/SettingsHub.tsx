@@ -1,0 +1,941 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  Volume2,
+  UserCircle2,
+  ShieldCheck,
+  BellRing,
+  KeyRound,
+  Upload,
+  Trash2,
+  Download,
+  CheckCircle2,
+  AlertTriangle,
+  Camera,
+  HardDrive,
+  Bell,
+  Moon,
+  Play,
+} from 'lucide-react';
+import type { AppUser, OrderRedirectLog, Prescription, Reminder, SavedMedicineSearch } from '../types.ts';
+import { apiFetch } from '../lib/api.ts';
+import { playTonePreview } from '../lib/alarm.ts';
+import { useLanguage } from '../lib/i18n.ts';
+import {
+  type AlarmTone,
+  type NotificationPrefs,
+  type PrivacyPrefs,
+} from '../lib/preferences.ts';
+import { PhoneInput } from './PhoneInput.tsx';
+import { LanguageSwitcher } from './LanguageSwitcher.tsx';
+import { detectDefaultCountryCode, isValidTenDigitPhone } from '../lib/phone.ts';
+
+type SettingsSection = 'alarm' | 'profile' | 'privacy' | 'notifications' | 'permissions';
+
+interface SettingsHubProps {
+  user: AppUser;
+  reminders: Reminder[];
+  prescriptions: Prescription[];
+  orderLogs: OrderRedirectLog[];
+  savedSearches: SavedMedicineSearch[];
+  notifPermission: string;
+  notifPrefs: NotificationPrefs;
+  privacyPrefs: PrivacyPrefs;
+  onUserUpdated: (user: AppUser) => void;
+  onTestAlarm: () => void;
+  onEnableNotifications: () => Promise<void>;
+  onNotifPrefsChange: (prefs: NotificationPrefs) => void;
+  onPrivacyPrefsChange: (prefs: PrivacyPrefs) => void;
+  onClearLocalData: () => void;
+  onToast: (msg: string) => void;
+}
+
+const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+const SNOOZE_OPTIONS = [5, 10, 15, 30];
+
+function splitPhone(raw: string | null | undefined): { code: string; digits: string } {
+  if (!raw) return { code: detectDefaultCountryCode(), digits: '' };
+  const cleaned = raw.replace(/\s+/g, '');
+  const m = /^(\+\d{1,3})(\d{10})$/.exec(cleaned);
+  if (m) return { code: m[1], digits: m[2] };
+  const onlyDigits = cleaned.replace(/\D/g, '');
+  if (onlyDigits.length === 10) return { code: detectDefaultCountryCode(), digits: onlyDigits };
+  return { code: detectDefaultCountryCode(), digits: onlyDigits.slice(-10) };
+}
+
+export function SettingsHub({
+  user,
+  reminders,
+  prescriptions,
+  orderLogs,
+  savedSearches,
+  notifPermission,
+  notifPrefs,
+  privacyPrefs,
+  onUserUpdated,
+  onTestAlarm,
+  onEnableNotifications,
+  onNotifPrefsChange,
+  onPrivacyPrefsChange,
+  onClearLocalData,
+  onToast,
+}: SettingsHubProps) {
+  const { language, setLanguage } = useLanguage();
+  const [section, setSection] = useState<SettingsSection>('alarm');
+
+  // Personal details form state
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const initialEmergency = splitPhone(user.patientProfile?.emergencyContact);
+  const [name, setName] = useState(user.name);
+  const [age, setAge] = useState(user.patientProfile?.age != null ? String(user.patientProfile.age) : '');
+  const [bloodGroup, setBloodGroup] = useState(user.patientProfile?.bloodGroup || 'O+');
+  const [allergies, setAllergies] = useState(user.patientProfile?.allergies || '');
+  const [emergencyCode, setEmergencyCode] = useState(initialEmergency.code);
+  const [emergencyDigits, setEmergencyDigits] = useState(initialEmergency.digits);
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(user.avatarUrl);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+
+  // Privacy clear confirmation
+  const [confirmClearLocal, setConfirmClearLocal] = useState(false);
+
+  // Permissions state
+  const [cameraState, setCameraState] = useState<'unknown' | 'granted' | 'denied' | 'unsupported'>('unknown');
+  const [storagePersisted, setStoragePersisted] = useState<boolean | null>(null);
+  const [storageUsageText, setStorageUsageText] = useState<string | null>(null);
+  const [alarmCheckStatus, setAlarmCheckStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    setName(user.name);
+    setAge(user.patientProfile?.age != null ? String(user.patientProfile.age) : '');
+    setBloodGroup(user.patientProfile?.bloodGroup || 'O+');
+    setAllergies(user.patientProfile?.allergies || '');
+    const em = splitPhone(user.patientProfile?.emergencyContact);
+    setEmergencyCode(em.code);
+    setEmergencyDigits(em.digits);
+    setAvatarUrl(user.avatarUrl);
+    setAvatarFailed(false);
+  }, [user]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined') return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraState('unsupported');
+    } else if (navigator.permissions && navigator.permissions.query) {
+      navigator.permissions
+        .query({ name: 'camera' as PermissionName })
+        .then((res) => {
+          if (res.state === 'granted') setCameraState('granted');
+          else if (res.state === 'denied') setCameraState('denied');
+          else setCameraState('unknown');
+        })
+        .catch(() => setCameraState('unknown'));
+    }
+
+    if (navigator.storage) {
+      if (navigator.storage.persisted) {
+        navigator.storage.persisted().then(setStoragePersisted).catch(() => {});
+      }
+      if (navigator.storage.estimate) {
+        navigator.storage
+          .estimate()
+          .then((est) => {
+            const usedMb = ((est.usage ?? 0) / (1024 * 1024)).toFixed(2);
+            const quotaMb = ((est.quota ?? 0) / (1024 * 1024)).toFixed(0);
+            setStorageUsageText(`${usedMb} MB used of ${quotaMb} MB`);
+          })
+          .catch(() => {});
+      }
+    }
+  }, []);
+
+  const initials = (name || user.name || 'P')
+    .trim()
+    .split(/\s+/)
+    .map((p) => p[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+
+  const handleAvatarPicked = (file: File | undefined) => {
+    if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setProfileError('Please choose a JPEG, PNG, or WebP image.');
+      return;
+    }
+    if (file.size > 1_200_000) {
+      setProfileError('Profile picture must be under 1.2 MB.');
+      return;
+    }
+    setProfileError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setAvatarUrl(reader.result);
+        setAvatarFailed(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveProfile = async (e: FormEvent) => {
+    e.preventDefault();
+    setProfileError(null);
+    if (name.trim().length < 2) {
+      setProfileError('Name must be at least 2 characters.');
+      return;
+    }
+    if (emergencyDigits && !isValidTenDigitPhone(emergencyDigits)) {
+      setProfileError('Emergency contact must be a valid 10-digit number.');
+      return;
+    }
+    setSavingProfile(true);
+    try {
+      const res = await apiFetch<{ user: AppUser }>('/api/patient/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: name.trim(),
+          age: age.trim() === '' ? null : Number(age),
+          bloodGroup,
+          allergies: allergies.trim() || null,
+          emergencyContact: emergencyDigits ? `${emergencyCode}${emergencyDigits}` : null,
+          avatarUrl,
+        }),
+      });
+      if (res.user) {
+        onUserUpdated(res.user);
+      }
+      onToast('Personal details saved.');
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Unable to save profile.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleExportData = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      patient: {
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        profile: user.patientProfile,
+      },
+      reminders,
+      prescriptions: prescriptions.map(({ fileDataUrl: _omit, ...rest }) => rest),
+      orderLogs,
+      savedSearches,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `medibridge-export-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onToast('Your health data JSON export has downloaded.');
+  };
+
+  const requestCameraPermission = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraState('unsupported');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      stream.getTracks().forEach((track) => track.stop());
+      setCameraState('granted');
+      onToast('Camera access verified for tablet and prescription scans.');
+    } catch {
+      setCameraState('denied');
+      onToast('Camera permission denied. You can still upload saved photos.');
+    }
+  };
+
+  const requestPersistentStorage = async () => {
+    if (!navigator.storage || !navigator.storage.persist) {
+      onToast('Browser file storage is ready for uploads.');
+      return;
+    }
+    try {
+      const granted = await navigator.storage.persist();
+      setStoragePersisted(granted);
+      onToast(granted ? 'Persistent browser storage enabled.' : 'Standard storage mode active.');
+    } catch {
+      onToast('Could not change browser storage persistence.');
+    }
+  };
+
+  const handleRunTestAlarmCheck = async () => {
+    if ('Notification' in window && Notification.permission === 'default') {
+      await onEnableNotifications();
+    }
+    onTestAlarm();
+    const browserStatus =
+      notifPermission === 'granted'
+        ? 'Browser notification sent'
+        : notifPermission === 'denied'
+          ? 'Browser notifications blocked (enable in browser settings)'
+          : 'In-app sound alarm triggered';
+    setAlarmCheckStatus(`${browserStatus} · Tone: ${notifPrefs.tone} · Snooze: ${notifPrefs.snoozeMinutes} min`);
+  };
+
+  const sections: Array<{ id: SettingsSection; label: string; icon: typeof Volume2 }> = [
+    { id: 'alarm', label: 'Test Alarm', icon: Volume2 },
+    { id: 'profile', label: 'Personal Details', icon: UserCircle2 },
+    { id: 'privacy', label: 'Privacy Details', icon: ShieldCheck },
+    { id: 'notifications', label: 'Notifications', icon: BellRing },
+    { id: 'permissions', label: 'Permissions', icon: KeyRound },
+  ];
+
+  return (
+    <div className="space-y-5">
+      {/* Sub-navigation tabs */}
+      <div className="flex flex-wrap gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm">
+        {sections.map((s) => {
+          const Icon = s.icon;
+          const active = section === s.id;
+          return (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => setSection(s.id)}
+              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                active
+                  ? 'bg-[#0D9488] text-white shadow-sm'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <span>{s.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* SECTION 1: TEST ALARM */}
+      {section === 'alarm' && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="font-display text-lg font-bold text-slate-900">Alarm &amp; Notification Self-Check</h2>
+              <p className="text-xs text-slate-500 max-w-xl leading-relaxed">
+                Test both the in-app alarm popup/chime sound and your browser push notification permission right now to be sure medication reminders never miss a beat.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleRunTestAlarmCheck()}
+              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#0D9488] to-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:from-teal-700 hover:to-emerald-700 shadow-md shadow-teal-900/10 cursor-pointer whitespace-nowrap"
+            >
+              <Volume2 className="h-4 w-4" />
+              <span>Trigger Test Alarm</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-1">
+              <p className="text-xs font-medium text-slate-500">Selected Alarm Tone</p>
+              <p className="text-sm font-bold capitalize text-slate-900">{notifPrefs.tone}</p>
+              <button
+                type="button"
+                onClick={() => playTonePreview(notifPrefs.tone)}
+                className="mt-1 inline-flex items-center gap-1 text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer"
+              >
+                <Play className="h-3 w-3" />
+                <span>Play chime preview</span>
+              </button>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-1">
+              <p className="text-xs font-medium text-slate-500">Browser Notifications</p>
+              <p
+                className={`text-sm font-bold ${
+                  notifPermission === 'granted'
+                    ? 'text-emerald-700'
+                    : notifPermission === 'denied'
+                      ? 'text-red-600'
+                      : 'text-amber-700'
+                }`}
+              >
+                {notifPermission === 'granted'
+                  ? 'Allowed'
+                  : notifPermission === 'denied'
+                    ? 'Blocked'
+                    : notifPermission === 'unsupported'
+                      ? 'Unsupported'
+                      : 'Not Yet Enabled'}
+              </p>
+              {notifPermission !== 'granted' && notifPermission !== 'unsupported' && (
+                <button
+                  type="button"
+                  onClick={() => void onEnableNotifications()}
+                  className="mt-1 text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer"
+                >
+                  Request permission
+                </button>
+              )}
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-1">
+              <p className="text-xs font-medium text-slate-500">Snooze Interval</p>
+              <p className="text-sm font-bold text-slate-900">{notifPrefs.snoozeMinutes} minutes</p>
+              <p className="text-[11px] text-slate-500">
+                Quiet hours: {notifPrefs.quietHoursEnabled ? `${notifPrefs.quietStart}–${notifPrefs.quietEnd}` : 'Off'}
+              </p>
+            </div>
+          </div>
+
+          {alarmCheckStatus && (
+            <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+              <span>{alarmCheckStatus}</span>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* SECTION 2: PERSONAL DETAILS */}
+      {section === 'profile' && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+          <form onSubmit={handleSaveProfile} className="space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-5 pb-5 border-b border-slate-100">
+              <div className="relative h-20 w-20 shrink-0 rounded-2xl overflow-hidden border-2 border-teal-200 bg-gradient-to-br from-[#0D9488] to-emerald-600 flex items-center justify-center shadow-sm">
+                {avatarUrl && !avatarFailed ? (
+                  <img
+                    src={avatarUrl}
+                    alt={name || user.name}
+                    onError={() => setAvatarFailed(true)}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <span className="font-display text-2xl font-bold text-white">{initials}</span>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <h2 className="font-display text-lg font-bold text-slate-900">Personal Details</h2>
+                <p className="text-xs text-slate-500">Upload a clear profile picture (JPEG, PNG, or WebP, max 1.2 MB).</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => avatarInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0D9488] px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>{avatarUrl ? 'Change Photo' : 'Upload Photo'}</span>
+                  </button>
+                  {avatarUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAvatarUrl(null);
+                        setAvatarFailed(false);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                      <span>Remove</span>
+                    </button>
+                  )}
+                  <input
+                    ref={avatarInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    className="hidden"
+                    onChange={(e) => {
+                      handleAvatarPicked(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {profileError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
+                {profileError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-[#F8FAFC] px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Email (read-only)</label>
+                <input
+                  type="email"
+                  disabled
+                  value={user.email}
+                  className="w-full rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2.5 text-sm text-slate-500 cursor-not-allowed"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Age</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={120}
+                  value={age}
+                  onChange={(e) => setAge(e.target.value)}
+                  placeholder="Enter your age"
+                  className="w-full rounded-xl border border-slate-300 bg-[#F8FAFC] px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Blood Group</label>
+                <select
+                  value={bloodGroup}
+                  onChange={(e) => setBloodGroup(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-[#F8FAFC] px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                >
+                  {BLOOD_GROUPS.map((bg) => (
+                    <option key={bg} value={bg}>
+                      {bg}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Known Allergies</label>
+              <input
+                type="text"
+                value={allergies}
+                onChange={(e) => setAllergies(e.target.value)}
+                placeholder="e.g., Penicillin, Sulfa drugs, Peanuts (leave blank if none)"
+                className="w-full rounded-xl border border-slate-300 bg-[#F8FAFC] px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            <div className="max-w-md">
+              <PhoneInput
+                id="settings-emergency"
+                label="Emergency Contact (10 digits)"
+                countryCode={emergencyCode}
+                onCountryCodeChange={setEmergencyCode}
+                digits={emergencyDigits}
+                onDigitsChange={setEmergencyDigits}
+              />
+            </div>
+
+            <div className="flex justify-end pt-2">
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="rounded-xl bg-[#0D9488] px-6 py-2.5 text-sm font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer shadow-sm"
+              >
+                {savingProfile ? 'Saving…' : 'Save Personal Details'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {/* SECTION 3: PRIVACY DETAILS */}
+      {section === 'privacy' && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-6">
+          <div className="space-y-1">
+            <h2 className="font-display text-lg font-bold text-slate-900">Privacy &amp; Data Controls</h2>
+            <p className="text-xs text-slate-500 max-w-2xl leading-relaxed">
+              Your medication schedules, prescriptions, and profile stay linked solely to your authenticated patient account in our PostgreSQL database. Uploaded prescription/tablet scans are checked strictly for readability and authenticity and are never retained on external model servers.
+            </p>
+          </div>
+
+          <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+            {([
+              {
+                key: 'storeSearchHistory' as const,
+                title: 'Save recent medicine searches on this device',
+                desc: 'Keeps your last few symptom or medicine queries for quick one-tap lookup.',
+              },
+              {
+                key: 'blurSensitivePreviews' as const,
+                title: 'Blur prescription thumbnails until clicked',
+                desc: 'Adds extra screen privacy when opening MediBridge in public spaces.',
+              },
+              {
+                key: 'analyticsOptIn' as const,
+                title: 'Share anonymous reliability metrics',
+                desc: 'Disabled by default — helps improve app stability without any personal health data.',
+              },
+            ]).map((item) => (
+              <div key={item.key} className="flex items-center justify-between gap-4 p-4">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">{item.title}</p>
+                  <p className="text-xs text-slate-500">{item.desc}</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={privacyPrefs[item.key]}
+                  onClick={() =>
+                    onPrivacyPrefsChange({
+                      ...privacyPrefs,
+                      [item.key]: !privacyPrefs[item.key],
+                    })
+                  }
+                  className={`relative h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                    privacyPrefs[item.key] ? 'bg-[#0D9488]' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                      privacyPrefs[item.key] ? 'left-[22px]' : 'left-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 flex flex-col justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Export Health Records</h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  Download your profile, reminders, saved searches, order history, and prescription metadata as JSON.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleExportData}
+                className="w-fit inline-flex items-center gap-1.5 rounded-xl border border-teal-600 bg-white px-4 py-2 text-xs font-semibold text-[#0D9488] hover:bg-teal-50 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export JSON</span>
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-red-200 bg-red-50/40 p-4 flex flex-col justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-red-700">Clear Local Browser Data</h3>
+                <p className="mt-1 text-xs text-red-600/90">
+                  Clears recent searches, custom cached photos, and triggered alarm history from this browser only. Your cloud database records remain safe.
+                </p>
+              </div>
+              {confirmClearLocal ? (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearLocalData();
+                      setConfirmClearLocal(false);
+                    }}
+                    className="rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700 cursor-pointer"
+                  >
+                    Confirm Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearLocal(false)}
+                    className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearLocal(true)}
+                  className="w-fit inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-white px-4 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Clear Local Cache</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* SECTION 4: NOTIFICATION DETAILS */}
+      {section === 'notifications' && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-lg font-bold text-slate-900">Notification Preferences</h2>
+              <p className="text-xs text-slate-500">Customize reminder sound, snooze interval, quiet hours, and language.</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-slate-600">Language:</span>
+              <LanguageSwitcher value={language} onChange={setLanguage} compact />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            {/* Sound Toggle & Tone Picker */}
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">Reminder Sound</p>
+                  <p className="text-xs text-slate-500">Play gentle audio when a dose alarm rings</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={notifPrefs.soundEnabled}
+                  onClick={() =>
+                    onNotifPrefsChange({ ...notifPrefs, soundEnabled: !notifPrefs.soundEnabled })
+                  }
+                  className={`relative h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                    notifPrefs.soundEnabled ? 'bg-[#0D9488]' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                      notifPrefs.soundEnabled ? 'left-[22px]' : 'left-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-slate-700">Chime Style</p>
+                <div className="grid grid-cols-3 gap-2">
+                  {([
+                    { id: 'calm' as AlarmTone, label: 'Calm Chime' },
+                    { id: 'pulse' as AlarmTone, label: 'Gentle Pulse' },
+                    { id: 'bell' as AlarmTone, label: 'Soft Bell' },
+                  ]).map((tone) => (
+                    <button
+                      key={tone.id}
+                      type="button"
+                      onClick={() => {
+                        onNotifPrefsChange({ ...notifPrefs, tone: tone.id });
+                        playTonePreview(tone.id);
+                      }}
+                      className={`rounded-xl border px-2.5 py-2 text-xs font-semibold transition-all cursor-pointer ${
+                        notifPrefs.tone === tone.id
+                          ? 'border-[#0D9488] bg-teal-50 text-[#0D9488]'
+                          : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                      }`}
+                    >
+                      {tone.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Snooze & Quiet Hours */}
+            <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-4">
+              <div>
+                <label className="block text-sm font-semibold text-slate-900 mb-2">Snooze Interval</label>
+                <div className="grid grid-cols-4 gap-2">
+                  {SNOOZE_OPTIONS.map((mins) => (
+                    <button
+                      key={mins}
+                      type="button"
+                      onClick={() => onNotifPrefsChange({ ...notifPrefs, snoozeMinutes: mins })}
+                      className={`rounded-xl border py-2 text-xs font-semibold transition-all cursor-pointer ${
+                        notifPrefs.snoozeMinutes === mins
+                          ? 'border-[#0D9488] bg-[#0D9488] text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-teal-300'
+                      }`}
+                    >
+                      {mins} min
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Moon className="h-4 w-4 text-slate-600" />
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">Quiet Hours</p>
+                      <p className="text-[11px] text-slate-500">Mute chime sound during sleep (modal still appears)</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={notifPrefs.quietHoursEnabled}
+                    onClick={() =>
+                      onNotifPrefsChange({
+                        ...notifPrefs,
+                        quietHoursEnabled: !notifPrefs.quietHoursEnabled,
+                      })
+                    }
+                    className={`relative h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                      notifPrefs.quietHoursEnabled ? 'bg-[#0D9488]' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                        notifPrefs.quietHoursEnabled ? 'left-[22px]' : 'left-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {notifPrefs.quietHoursEnabled && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">From</label>
+                      <input
+                        type="time"
+                        value={notifPrefs.quietStart}
+                        onChange={(e) => onNotifPrefsChange({ ...notifPrefs, quietStart: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">Until</label>
+                      <input
+                        type="time"
+                        value={notifPrefs.quietEnd}
+                        onChange={(e) => onNotifPrefsChange({ ...notifPrefs, quietEnd: e.target.value })}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* SECTION 5: PERMISSIONS */}
+      {section === 'permissions' && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
+          <div>
+            <h2 className="font-display text-lg font-bold text-slate-900">Device &amp; Browser Permissions</h2>
+            <p className="text-xs text-slate-500">Check live status and request access for notifications, camera scanning, and file storage.</p>
+          </div>
+
+          <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+            {/* Browser Notifications */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-teal-50 text-[#0D9488]">
+                  <Bell className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">Browser Notifications</p>
+                  <p className="text-xs text-slate-500">Required to pop up medication reminders even when switching tabs.</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${
+                    notifPermission === 'granted'
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : notifPermission === 'denied'
+                        ? 'bg-red-50 text-red-700'
+                        : 'bg-amber-50 text-amber-800'
+                  }`}
+                >
+                  {notifPermission === 'granted' ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
+                  <span>
+                    {notifPermission === 'granted'
+                      ? 'Granted'
+                      : notifPermission === 'denied'
+                        ? 'Blocked'
+                        : notifPermission === 'unsupported'
+                          ? 'Unsupported'
+                          : 'Prompt Needed'}
+                  </span>
+                </span>
+                {notifPermission !== 'granted' && notifPermission !== 'unsupported' && (
+                  <button
+                    type="button"
+                    onClick={() => void onEnableNotifications()}
+                    className="rounded-xl bg-[#0D9488] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+                  >
+                    Allow
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Camera Access */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+                  <Camera className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">Camera Access</p>
+                  <p className="text-xs text-slate-500">Used when capturing tablet strips or paper prescriptions directly on mobile.</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${
+                    cameraState === 'granted'
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : cameraState === 'denied'
+                        ? 'bg-red-50 text-red-700'
+                        : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {cameraState === 'granted'
+                    ? 'Granted'
+                    : cameraState === 'denied'
+                      ? 'Blocked'
+                      : cameraState === 'unsupported'
+                        ? 'Upload Only'
+                        : 'Not Checked'}
+                </span>
+                {cameraState !== 'granted' && cameraState !== 'unsupported' && (
+                  <button
+                    type="button"
+                    onClick={() => void requestCameraPermission()}
+                    className="rounded-xl bg-[#0D9488] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+                  >
+                    Request
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Storage / File Access */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
+                  <HardDrive className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">Storage &amp; File Access</p>
+                  <p className="text-xs text-slate-500">
+                    Allows uploading prescriptions and storing local preferences.
+                    {storageUsageText ? ` (${storageUsageText})` : ''}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>{storagePersisted ? 'Persistent' : 'Active'}</span>
+                </span>
+                {!storagePersisted && (
+                  <button
+                    type="button"
+                    onClick={() => void requestPersistentStorage()}
+                    className="rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Persist
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

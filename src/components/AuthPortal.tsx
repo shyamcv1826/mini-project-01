@@ -1,0 +1,676 @@
+import { useMemo, useState, type FormEvent } from 'react';
+import {
+  Mail,
+  Lock,
+  AlertCircle,
+  Eye,
+  EyeOff,
+  CheckCircle2,
+  X,
+  User,
+  RefreshCw,
+  ShieldCheck,
+} from 'lucide-react';
+import type { AppUser } from '../types.ts';
+import { apiFetch, setSessionToken } from '../lib/api.ts';
+import { signInWithGoogle } from '../lib/firebase.ts';
+import { detectDefaultCountryCode, isValidTenDigitPhone } from '../lib/phone.ts';
+import { useLanguage } from '../lib/i18n.ts';
+import { PhoneInput } from './PhoneInput.tsx';
+import { LanguageSwitcher } from './LanguageSwitcher.tsx';
+import { BrandLogo } from './BrandLogo.tsx';
+
+interface AuthPortalProps {
+  onAuthenticated: (user: AppUser) => void;
+  onNeedsOnboarding: (firebaseInfo: { uid: string; email: string; name: string }) => void;
+}
+
+interface HealthQuote {
+  text: string;
+  author?: string;
+}
+
+const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+const LOGIN_HERO_IMAGE = '/images/login-hero.jpg';
+
+const DAILY_HEALTH_QUOTES: HealthQuote[] = [
+  {
+    text: 'Wherever the art of medicine is loved, there is also a love of humanity.',
+    author: 'Hippocrates',
+  },
+  {
+    text: "Take care of your body. It's the only place you have to live.",
+  },
+  {
+    text: 'Consistency in small habits builds lasting health.',
+  },
+  {
+    text: 'The greatest wealth is health.',
+    author: 'Virgil',
+  },
+  {
+    text: 'Every dose taken on time is a quiet promise kept to yourself.',
+  },
+  {
+    text: 'Good health is daily balance, steady care, and informed choices.',
+  },
+];
+
+function getInitialDailyQuoteIndex(): number {
+  const now = new Date();
+  const start = new Date(now.getFullYear(), 0, 0);
+  const dayOfYear = Math.floor((now.getTime() - start.getTime()) / (1000 * 60 * 60 * 24));
+  return Math.abs(dayOfYear) % DAILY_HEALTH_QUOTES.length;
+}
+
+export function AuthPortal({ onAuthenticated, onNeedsOnboarding }: AuthPortalProps) {
+  const { language, t, setLanguage } = useLanguage();
+  const [mode, setMode] = useState<'login' | 'signup'>('login');
+  const [heroImgError, setHeroImgError] = useState(false);
+
+  const initialQuoteIdx = useMemo(() => getInitialDailyQuoteIndex(), []);
+  const [quoteIdx, setQuoteIdx] = useState<number>(initialQuoteIdx);
+  const currentQuote = DAILY_HEALTH_QUOTES[quoteIdx];
+
+  // Direct Email & Password fields (no OTP tabs or modals)
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [countryCode, setCountryCode] = useState<string>(() => detectDefaultCountryCode());
+  const [phoneDigits, setPhoneDigits] = useState('');
+  const [password, setPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
+  // Optional patient signup fields
+  const [age, setAge] = useState('');
+  const [bloodGroup, setBloodGroup] = useState('O+');
+  const [emergencyCode, setEmergencyCode] = useState<string>(() => detectDefaultCountryCode());
+  const [emergencyDigits, setEmergencyDigits] = useState('');
+
+  // Forgot password modal
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [forgotResult, setForgotResult] = useState<string | null>(null);
+  const [forgotError, setForgotError] = useState<string | null>(null);
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const isPhoneValid = isValidTenDigitPhone(phoneDigits);
+  const fullPhone = phoneDigits ? `${countryCode}${phoneDigits}` : '';
+  const fullEmergencyContact = emergencyDigits ? `${emergencyCode}${emergencyDigits}` : '';
+  const isEmergencyInvalid = emergencyDigits.length > 0 && !isValidTenDigitPhone(emergencyDigits);
+  const passwordsMismatch = mode === 'signup' && confirmPassword.length > 0 && password !== confirmPassword;
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (mode === 'signup') {
+      if (!isPhoneValid) {
+        setError('Please enter a valid 10-digit mobile number.');
+        return;
+      }
+      if (password.length < 8) {
+        setError('Password must be at least 8 characters long.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+      if (isEmergencyInvalid) {
+        setError('Please enter a valid 10-digit emergency contact number.');
+        return;
+      }
+    }
+    setLoading(true);
+    try {
+      if (mode === 'login') {
+        const res = await apiFetch<{ token: string; user: AppUser }>(
+          '/api/auth/login',
+          {
+            method: 'POST',
+            body: JSON.stringify({ email, password, rememberMe }),
+          },
+          { requireAuth: false },
+        );
+        setSessionToken(res.token);
+        onAuthenticated(res.user);
+      } else {
+        const res = await apiFetch<{ token: string; user: AppUser }>(
+          '/api/auth/register',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              name,
+              email,
+              phone: fullPhone,
+              password,
+              age,
+              bloodGroup,
+              emergencyContact: fullEmergencyContact,
+              preferredLanguage: language,
+            }),
+          },
+          { requireAuth: false },
+        );
+        setSessionToken(res.token);
+        onAuthenticated(res.user);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setForgotError(null);
+    setForgotResult(null);
+    setForgotLoading(true);
+    try {
+      const res = await apiFetch<{ sent: boolean; message: string }>(
+        '/api/auth/forgot-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email: forgotEmail }),
+        },
+        { requireAuth: false },
+      );
+      setForgotResult(res.message);
+    } catch (err) {
+      setForgotError(err instanceof Error ? err.message : 'Could not process reset request.');
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      setSessionToken(null);
+      await signInWithGoogle();
+      const me = await apiFetch<{
+        needsOnboarding: boolean;
+        user: AppUser | null;
+        firebaseUser?: { uid: string; email: string; name: string };
+      }>('/api/auth/me');
+      if (me.needsOnboarding && me.firebaseUser) {
+        onNeedsOnboarding(me.firebaseUser);
+      } else if (me.user) {
+        onAuthenticated(me.user);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.';
+      setError(msg.replace('Firebase: ', ''));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="relative min-h-screen w-full overflow-x-hidden flex flex-col justify-between bg-[#07262A]">
+      {/* Full-Screen Extended Clinician Photo Background */}
+      {!heroImgError ? (
+        <img
+          src={LOGIN_HERO_IMAGE}
+          alt="Clinician with stethoscope using secure MediBridge login portal"
+          onError={() => setHeroImgError(true)}
+          className="fixed inset-0 h-full w-full object-cover object-center select-none pointer-events-none"
+        />
+      ) : (
+        <div
+          className="fixed inset-0 bg-gradient-to-br from-[#062226] via-[#0B3D40] to-[#0D9488] pointer-events-none"
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Subtle measured dark/teal gradient overlay preserving photo clarity & contrast */}
+      <div
+        className="fixed inset-0 bg-gradient-to-br from-[#041C20]/70 via-[#083036]/42 to-[#0A5A60]/45 pointer-events-none"
+        aria-hidden="true"
+      />
+      <div
+        className="fixed inset-0 bg-gradient-to-t from-[#031618]/80 via-transparent to-[#041B1E]/55 pointer-events-none"
+        aria-hidden="true"
+      />
+
+      {/* Top Header with New Attached MediBridge Logo + Language Switcher */}
+      <header className="relative z-20 flex items-center justify-between gap-4 px-5 py-4 sm:px-10 sm:py-5">
+        <BrandLogo
+          sizeClass="h-10 w-10 sm:h-11 sm:w-11"
+          showWordmark
+          onDark
+          wordmarkClassName="text-lg sm:text-xl drop-shadow-sm"
+        />
+        <LanguageSwitcher value={language} onChange={setLanguage} compact />
+      </header>
+
+      {/* Main Centered Photo-Overlay Stage: Glass Login Form placed directly over the holographic screen zone */}
+      <main className="relative z-10 flex-1 flex items-center justify-center px-4 py-6 sm:px-8 lg:px-12">
+        <div className="w-full max-w-[1220px] grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
+          {/* Left Side: Editorial tagline + Rotating Daily Health Thought over the scrubs/stethoscope area */}
+          <div className="order-2 lg:order-1 lg:col-span-5 flex flex-col justify-end space-y-5 max-w-lg mx-auto lg:mx-0">
+            <div className="hidden lg:block space-y-2.5">
+              <p className="text-xs font-semibold tracking-wider text-teal-200 drop-shadow">
+                Patient Medication Care &amp; Safety
+              </p>
+              <h1 className="font-display text-3xl xl:text-[38px] font-bold tracking-tight leading-[1.12] text-white text-balance drop-shadow-[0_2px_12px_rgba(0,0,0,0.45)]">
+                Your Health, Connected Safely.
+              </h1>
+            </div>
+
+            {/* Daily Health Thought / Inspiring Quote */}
+            <figure className="rounded-2xl bg-[#041E22]/60 backdrop-blur-md px-5 py-4 ring-1 ring-white/20 shadow-[0_12px_32px_rgba(0,0,0,0.28)]">
+              <div className="flex items-stretch gap-3.5">
+                <span
+                  className="w-[3px] shrink-0 rounded-full bg-gradient-to-b from-teal-300 via-[#2DD4BF] to-emerald-400"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold tracking-wide text-teal-200">
+                      Thought for Today
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setQuoteIdx((prev) => (prev + 1) % DAILY_HEALTH_QUOTES.length)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-teal-100/85 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+                      aria-label="Show next health quote"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>Next</span>
+                    </button>
+                  </div>
+                  <blockquote className="font-serif italic text-[15px] sm:text-base leading-relaxed text-white">
+                    &ldquo;{currentQuote.text}&rdquo;
+                  </blockquote>
+                  {currentQuote.author && (
+                    <figcaption className="text-xs font-medium text-teal-200/90">
+                      &mdash; {currentQuote.author}
+                    </figcaption>
+                  )}
+                </div>
+              </div>
+            </figure>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs text-teal-100/90">
+              <span className="inline-flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-teal-300 shrink-0" />
+                <span>Private patient records</span>
+              </span>
+              <span aria-hidden="true" className="text-white/35">·</span>
+              <span>English, हिन्दी &amp; ಕನ್ನಡ</span>
+            </div>
+          </div>
+
+          {/* Center/Right Holographic Glass Login Overlay — positioned cleanly over the photo's Username/Password/Login zone */}
+          <div className="order-1 lg:order-2 lg:col-span-7 flex justify-center lg:justify-start lg:pl-4 xl:pl-8">
+            <div className="w-full max-w-[440px] rounded-2xl border border-white/45 bg-[#0A343D]/68 backdrop-blur-xl px-6 py-7 sm:px-8 sm:py-8 shadow-[0_24px_70px_rgba(2,18,22,0.55),inset_0_1px_0_rgba(255,255,255,0.28)]">
+              <div className="text-center mb-6">
+                <h2 className="font-display text-2xl font-bold tracking-tight text-white">
+                  {mode === 'login' ? 'Sign In' : 'Create Account'}
+                </h2>
+                <p className="mt-1 text-xs sm:text-sm text-teal-100/85">
+                  {mode === 'login'
+                    ? 'Enter your credentials to access MediBridge'
+                    : 'Set up your personal MediBridge patient account'}
+                </p>
+              </div>
+
+              {error && (
+                <div className="mb-4 flex items-start gap-2 rounded-xl border border-red-300/60 bg-red-950/75 px-3.5 py-2.5 text-xs text-red-100 backdrop-blur-sm">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-300" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleSubmit} className="space-y-4">
+                {mode === 'signup' && (
+                  <div className="relative">
+                    <User className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/80" />
+                    <input
+                      id="signup-name"
+                      type="text"
+                      required
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder={t.fullName}
+                      className="w-full rounded-lg bg-white/18 pl-10 pr-4 py-2.5 text-sm text-white placeholder:text-white/75 border border-white/40 focus:border-teal-200 focus:bg-white/25 focus:outline-none focus:ring-2 focus:ring-teal-300/40 transition-all"
+                    />
+                  </div>
+                )}
+
+                {/* Translucent Username / Email Input matching the photo */}
+                <div className="relative">
+                  <User className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/90" />
+                  <input
+                    id="auth-email"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="Username / Email Address"
+                    aria-label="Username or Email Address"
+                    className="w-full rounded-lg bg-white/20 pl-11 pr-4 py-3 text-sm font-medium text-white placeholder:text-white/80 border border-white/45 focus:border-teal-200 focus:bg-white/28 focus:outline-none focus:ring-2 focus:ring-teal-300/45 transition-all"
+                  />
+                </div>
+
+                {mode === 'signup' && (
+                  <div className="rounded-lg bg-white/95 p-2.5 text-slate-900">
+                    <PhoneInput
+                      id="signup-phone"
+                      label={t.mobileNumber}
+                      countryCode={countryCode}
+                      onCountryCodeChange={setCountryCode}
+                      digits={phoneDigits}
+                      onDigitsChange={setPhoneDigits}
+                      required={true}
+                    />
+                  </div>
+                )}
+
+                {/* Translucent Password Input matching the photo */}
+                <div className="relative">
+                  <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/90" />
+                  <input
+                    id="auth-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={mode === 'signup' ? 8 : 1}
+                    autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={mode === 'signup' ? 'Password (min. 8 characters)' : 'Password'}
+                    aria-label="Password"
+                    className="w-full rounded-lg bg-white/20 pl-11 pr-11 py-3 text-sm font-medium text-white placeholder:text-white/80 border border-white/45 focus:border-teal-200 focus:bg-white/28 focus:outline-none focus:ring-2 focus:ring-teal-300/45 transition-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-white/80 hover:text-white cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+
+                {/* Remember Me & Forgot Password row matching the photo layout */}
+                {mode === 'login' && (
+                  <div className="flex items-center justify-between gap-2 text-xs text-white/90 px-0.5">
+                    <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={rememberMe}
+                        onChange={(e) => setRememberMe(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-white/60 bg-white/20 text-[#0D9488] focus:ring-teal-300"
+                      />
+                      <span>Remember Me</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotEmail(email);
+                        setForgotError(null);
+                        setForgotResult(null);
+                        setForgotOpen(true);
+                      }}
+                      className="font-medium text-teal-100 hover:text-white hover:underline transition-colors cursor-pointer"
+                    >
+                      Forgot Password?
+                    </button>
+                  </div>
+                )}
+
+                {mode === 'signup' && (
+                  <div className="space-y-3">
+                    <div className="relative">
+                      <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/85" />
+                      <input
+                        id="signup-confirm-password"
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Confirm Password"
+                        className={`w-full rounded-lg bg-white/20 pl-11 pr-11 py-2.5 text-sm text-white placeholder:text-white/75 border focus:bg-white/28 focus:outline-none focus:ring-2 transition-all ${
+                          passwordsMismatch
+                            ? 'border-red-300 focus:ring-red-300/40'
+                            : 'border-white/45 focus:border-teal-200 focus:ring-teal-300/40'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword((prev) => !prev)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-white/80 hover:text-white cursor-pointer"
+                        aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                      >
+                        {showConfirmPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                    {passwordsMismatch && (
+                      <p className="text-[11px] font-medium text-red-200">Passwords do not match.</p>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={120}
+                        value={age}
+                        onChange={(e) => setAge(e.target.value)}
+                        placeholder={`${t.age} (optional)`}
+                        className="w-full rounded-lg bg-white/20 px-3 py-2 text-xs text-white placeholder:text-white/75 border border-white/40 focus:border-teal-200 focus:outline-none"
+                      />
+                      <select
+                        value={bloodGroup}
+                        onChange={(e) => setBloodGroup(e.target.value)}
+                        aria-label={t.bloodGroup}
+                        className="w-full rounded-lg bg-white/95 px-3 py-2 text-xs font-medium text-slate-900 border border-white/40 focus:border-teal-300 focus:outline-none"
+                      >
+                        {BLOOD_GROUPS.map((bg) => (
+                          <option key={bg} value={bg}>
+                            Blood: {bg}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="rounded-lg bg-white/95 p-2.5 text-slate-900">
+                      <PhoneInput
+                        id="signup-emergency"
+                        label={t.emergencyContact}
+                        countryCode={emergencyCode}
+                        onCountryCodeChange={setEmergencyCode}
+                        digits={emergencyDigits}
+                        onDigitsChange={setEmergencyDigits}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Prominent Login Button matching the photo's central white/teal Login bar */}
+                <button
+                  type="submit"
+                  disabled={
+                    loading ||
+                    (mode === 'signup' &&
+                      (!isPhoneValid || isEmergencyInvalid || password !== confirmPassword))
+                  }
+                  className="w-full rounded-lg bg-white hover:bg-teal-50 active:bg-teal-100 py-3 px-6 text-sm font-bold text-[#0B3940] shadow-lg shadow-black/25 disabled:opacity-55 disabled:cursor-not-allowed transition-all cursor-pointer"
+                >
+                  {loading ? 'Please wait…' : mode === 'login' ? 'Login' : 'Create Account'}
+                </button>
+              </form>
+
+              <div className="my-4 flex items-center gap-3">
+                <span className="h-px flex-1 bg-white/25" />
+                <span className="text-[11px] font-medium text-white/80">or</span>
+                <span className="h-px flex-1 bg-white/25" />
+              </div>
+
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleGoogleSignIn}
+                className="w-full flex items-center justify-center gap-2.5 rounded-lg bg-white/16 hover:bg-white/25 border border-white/40 px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-60 transition-colors cursor-pointer"
+              >
+                <svg className="h-4 w-4 shrink-0 bg-white rounded-full p-[1px]" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                  <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                  <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
+                  <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
+                </svg>
+                <span>{t.continueWithGoogle}</span>
+              </button>
+
+              <p className="mt-5 text-center text-xs text-teal-100/90">
+                {mode === 'login' ? (
+                  <>
+                    New to MediBridge?{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('signup');
+                        setError(null);
+                      }}
+                      className="font-bold text-white underline underline-offset-2 hover:text-teal-200 cursor-pointer"
+                    >
+                      Create an account
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    Already have an account?{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('login');
+                        setError(null);
+                      }}
+                      className="font-bold text-white underline underline-offset-2 hover:text-teal-200 cursor-pointer"
+                    >
+                      Login
+                    </button>
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      {/* Subtle Footer */}
+      <footer className="relative z-10 px-6 pb-4 text-center text-[11px] text-white/65">
+        &copy; {new Date().getFullYear()} MediBridge Patient Portal
+      </footer>
+
+      {/* Forgot Password Modal */}
+      {forgotOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#04191B]/70 backdrop-blur-sm p-4"
+          onClick={() => setForgotOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <BrandLogo sizeClass="h-9 w-9" />
+                <div>
+                  <h3 className="font-display text-base font-bold text-[#0F2F2A]">Reset Password</h3>
+                  <p className="text-xs text-slate-500">Recover access to your MediBridge account</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setForgotOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+                aria-label="Close password reset modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {forgotError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {forgotError}
+              </div>
+            )}
+
+            {forgotResult ? (
+              <div className="space-y-4">
+                <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-3 text-xs text-emerald-900">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
+                  <span>{forgotResult}</span>
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForgotOpen(false);
+                      void handleGoogleSignIn();
+                    }}
+                    className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {t.continueWithGoogle}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setForgotOpen(false)}
+                    className="rounded-xl bg-[#0D9488] px-5 py-2 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleForgotSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    {t.emailAddress}
+                  </label>
+                  <div className="relative">
+                    <Mail className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <input
+                      type="email"
+                      required
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full rounded-xl bg-slate-50 pl-10 pr-4 py-2.5 text-sm text-slate-900 border border-slate-200 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setForgotOpen(false)}
+                    className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={forgotLoading}
+                    className="rounded-xl bg-[#0D9488] px-5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    {forgotLoading ? 'Checking…' : 'Send Recovery Steps'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

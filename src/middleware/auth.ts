@@ -1,0 +1,159 @@
+import type { Request, Response, NextFunction } from 'express';
+import { eq } from 'drizzle-orm';
+import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifySessionToken } from '../lib/session.ts';
+import { db, isTransientDbError, withDbRetry } from '../db/index.ts';
+import { users } from '../db/schema.ts';
+
+export interface AuthContext {
+  userId: number | null;
+  uid: string;
+  email: string;
+  name?: string;
+  role: 'PATIENT' | 'DOCTOR' | null;
+  source: 'firebase' | 'session';
+}
+
+export interface AuthRequest extends Request {
+  auth?: AuthContext;
+}
+
+export const requireAuth = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Unauthorized: Missing bearer token' });
+    return;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    res.status(401).json({ error: 'Unauthorized: Empty bearer token' });
+    return;
+  }
+
+  // First try server-signed MediBridge session token
+  if (token.startsWith('mb.')) {
+    const payload = verifySessionToken(token);
+    if (!payload) {
+      res.status(401).json({ error: 'Unauthorized: Invalid or expired session' });
+      return;
+    }
+    try {
+      const [dbUser] = await withDbRetry(() =>
+        db
+          .select({
+            id: users.id,
+            uid: users.uid,
+            email: users.email,
+            name: users.name,
+            role: users.role,
+          })
+          .from(users)
+          .where(eq(users.id, payload.userId))
+          .limit(1),
+      );
+
+      if (!dbUser) {
+        res.status(401).json({ error: 'Unauthorized: Account not found' });
+        return;
+      }
+
+      req.auth = {
+        userId: dbUser.id,
+        uid: dbUser.uid,
+        email: dbUser.email,
+        name: dbUser.name,
+        role: dbUser.role === 'DOCTOR' ? 'DOCTOR' : 'PATIENT',
+        source: 'session',
+      };
+      next();
+      return;
+    } catch (error) {
+      console.error('Session lookup failed:', error);
+      const status = isTransientDbError(error) ? 503 : 500;
+      res.status(status).json({
+        error:
+          status === 503
+            ? 'Database connection interrupted. Please try again.'
+            : 'Authentication verification failed',
+      });
+      return;
+    }
+  }
+
+  // Otherwise verify Firebase ID token first (separate from DB lookup so DB hiccups never return 401)
+  let decoded;
+  try {
+    decoded = await adminAuth.verifyIdToken(token);
+  } catch (error) {
+    console.error('Firebase ID token verification failed:', error);
+    res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    return;
+  }
+
+  try {
+    const email = decoded.email ?? '';
+    const [dbUser] = await withDbRetry(() =>
+      db
+        .select({
+          id: users.id,
+          uid: users.uid,
+          email: users.email,
+          name: users.name,
+          role: users.role,
+        })
+        .from(users)
+        .where(eq(users.uid, decoded.uid))
+        .limit(1),
+    );
+
+    req.auth = {
+      userId: dbUser?.id ?? null,
+      uid: decoded.uid,
+      email: dbUser?.email ?? email,
+      name: dbUser?.name ?? decoded.name,
+      role: dbUser ? (dbUser.role === 'DOCTOR' ? 'DOCTOR' : 'PATIENT') : null,
+      source: 'firebase',
+    };
+    next();
+  } catch (error) {
+    console.error('User lookup after Firebase token verification failed:', error);
+    const status = isTransientDbError(error) ? 503 : 500;
+    res.status(status).json({
+      error:
+        status === 503
+          ? 'Database connection interrupted. Please try again.'
+          : 'Authentication lookup failed',
+    });
+  }
+};
+
+export const requireRegistered = (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): void => {
+  if (!req.auth || req.auth.userId === null || req.auth.role === null) {
+    res.status(403).json({ error: 'Complete your MediBridge profile to continue.' });
+    return;
+  }
+  next();
+};
+
+export const requireRole = (role: 'PATIENT' | 'DOCTOR') => {
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.auth || req.auth.userId === null) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    if (req.auth.role !== role) {
+      res.status(403).json({ error: `Access restricted to ${role.toLowerCase()} accounts.` });
+      return;
+    }
+    next();
+  };
+};

@@ -1,0 +1,6 @@
+{
+  "name": "MediBridge",
+  "description": "Clinical-modern patient healthcare workspace for medication reminders, dosage limits, expiry alerts, stock tracking, symptom search, and pharmacy refills.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
