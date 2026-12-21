@@ -19,6 +19,7 @@ export interface RxScanResult {
   summary: string;
   warningReason: string;
   previewUrl?: string;
+  compressedNote?: string;
 }
 
 export interface TabletCandidateMatch {
@@ -40,6 +41,7 @@ export interface TabletScanResult {
   summary: string;
   matchedCandidates?: TabletCandidateMatch[];
   previewUrl?: string;
+  compressedNote?: string;
 }
 
 interface SearchScanPanelProps {
@@ -174,6 +176,9 @@ export function SearchScanPanel({
                       : rxScanResult.warningReason ||
                         'The uploaded photo could not be confirmed as a clearly readable prescription. Ordering Rx medicines still requires a clear prescription upload.'}
                   </p>
+                  {rxScanResult.compressedNote && (
+                    <p className="text-[11px] opacity-75">{rxScanResult.compressedNote}</p>
+                  )}
                   {rxScanResult.detectedMedicines.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pt-1">
                       {rxScanResult.detectedMedicines.map((med) => (
@@ -252,6 +257,9 @@ export function SearchScanPanel({
                       ? `Active salt: ${tabletScanResult.activeIngredient} ${tabletScanResult.strength}`
                       : 'Try photographing the medicine strip flat in bright light.')}
                 </p>
+                {tabletScanResult.compressedNote && (
+                  <p className="text-[11px] opacity-75">{tabletScanResult.compressedNote}</p>
+                )}
 
                 {candidates.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">

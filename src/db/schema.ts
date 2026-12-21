@@ -12,10 +12,16 @@ export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
   email: text('email').notNull().unique(),
+  username: text('username'),
+  usernameLower: text('username_lower'),
   phone: text('phone'),
   passwordHash: text('password_hash'),
   name: text('name').notNull(),
-  role: text('role').notNull().default('PATIENT'), // 'PATIENT' | 'DOCTOR'
+  role: text('role').notNull().default('PATIENT'), // 'PATIENT' | 'DOCTOR' | 'ADMIN'
+  status: text('status').notNull().default('ACTIVE'), // 'ACTIVE' | 'SUSPENDED'
+  emailVerified: boolean('email_verified').notNull().default(false),
+  emailVerificationTokenHash: text('email_verification_token_hash'),
+  emailVerificationExpiresAt: timestamp('email_verification_expires_at'),
   avatarUrl: text('avatar_url'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -68,6 +74,10 @@ export const medicines = pgTable('medicines', {
   maxDailyDosage: text('max_daily_dosage'),
   maxDailyDoses: integer('max_daily_doses'),
   notes: text('notes'),
+  price: integer('price').notNull().default(120),
+  stockQuantity: integer('stock_quantity').notNull().default(50),
+  lowStockThreshold: integer('low_stock_threshold').notNull().default(10),
+  expiryDate: text('expiry_date'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -189,6 +199,59 @@ export const savedMedicineSearches = pgTable('saved_medicine_searches', {
   query: text('query').notNull(),
   notes: text('notes'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const orders = pgTable('orders', {
+  id: serial('id').primaryKey(),
+  orderCode: text('order_code').notNull().unique(),
+  patientId: integer('patient_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  medicineId: integer('medicine_id').references(() => medicines.id, {
+    onDelete: 'set null',
+  }),
+  prescriptionId: integer('prescription_id').references(() => prescriptions.id, {
+    onDelete: 'set null',
+  }),
+  medicineName: text('medicine_name').notNull(),
+  quantity: integer('quantity').notNull().default(1),
+  unitPrice: integer('unit_price').notNull().default(120),
+  totalAmount: integer('total_amount').notNull().default(120),
+  status: text('status').notNull().default('Pending'), // 'Pending' | 'Confirmed' | 'Processing' | 'Dispatched' | 'Delivered' | 'Cancelled'
+  pharmacyPartner: text('pharmacy_partner').notNull().default('MediBridge Pharmacy'),
+  notes: text('notes'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const passwordResetTokens = pgTable('password_reset_tokens', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  tokenHash: text('token_hash').notNull().unique(),
+  expiresAt: timestamp('expires_at').notNull(),
+  usedAt: timestamp('used_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const adminAuditLogs = pgTable('admin_audit_logs', {
+  id: serial('id').primaryKey(),
+  adminUserId: integer('admin_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  adminEmail: text('admin_email').notNull(),
+  action: text('action').notNull(),
+  entityType: text('entity_type').notNull(),
+  entityId: text('entity_id'),
+  details: text('details'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const systemSettings = pgTable('system_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 export const usersRelations = relations(users, ({ one, many }) => ({

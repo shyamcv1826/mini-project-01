@@ -54,8 +54,13 @@ export async function apiFetch<T = unknown>(
       data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Request failed (${res.status})`;
-    const err = new Error(errMsg) as Error & { status?: number };
+    const field =
+      data && typeof data === 'object' && 'field' in data && typeof (data as { field: unknown }).field === 'string'
+        ? (data as { field: string }).field
+        : undefined;
+    const err = new Error(errMsg) as Error & { status?: number; field?: string };
     err.status = res.status;
+    if (field) err.field = field;
     throw err;
   }
 

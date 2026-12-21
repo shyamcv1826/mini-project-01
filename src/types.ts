@@ -1,6 +1,13 @@
-export type UserRole = 'PATIENT';
+export type UserRole = 'PATIENT' | 'ADMIN';
 export type AppLanguage = 'en' | 'hi' | 'kn';
 export type DashboardTemplate = 'clinical' | 'compact' | 'focus';
+export type OrderStatus =
+  | 'Pending'
+  | 'Confirmed'
+  | 'Processing'
+  | 'Dispatched'
+  | 'Delivered'
+  | 'Cancelled';
 
 export interface PatientProfile {
   age: number | null;
@@ -15,9 +22,12 @@ export interface AppUser {
   id: number;
   uid: string;
   email: string;
+  username?: string | null;
   phone: string | null;
   name: string;
   role: UserRole;
+  status?: 'ACTIVE' | 'SUSPENDED';
+  emailVerified?: boolean;
   avatarUrl: string | null;
   patientProfile?: PatientProfile | null;
 }
@@ -39,6 +49,10 @@ export interface Medicine {
   maxDailyDosage: string | null;
   maxDailyDoses: number | null;
   notes: string | null;
+  price?: number;
+  stockQuantity?: number;
+  lowStockThreshold?: number;
+  expiryDate?: string | null;
 }
 
 export interface Prescription {

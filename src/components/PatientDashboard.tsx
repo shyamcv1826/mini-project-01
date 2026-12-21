@@ -48,7 +48,13 @@ import type {
   SavedMedicineSearch,
   StockLog,
 } from '../types.ts';
-import { apiFetch } from '../lib/api.ts';
+import { apiFetch, getSessionToken } from '../lib/api.ts';
+import { auth } from '../lib/firebase.ts';
+import {
+  compressImageForScan,
+  fetchWithTimeoutAndRetry,
+  formatBytes,
+} from '../lib/imageCompression.ts';
 import { PHARMACY_PARTNERS } from '../lib/pharmacies.ts';
 import {
   formatCountdown,
@@ -715,12 +721,45 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
       reader.readAsDataURL(file);
     });
 
+  const postScanWithCompression = async <T,>(url: string, dataUrl: string): Promise<T> => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const sessionToken = getSessionToken();
+    if (sessionToken) {
+      headers['Authorization'] = `Bearer ${sessionToken}`;
+    } else if (auth.currentUser) {
+      const idToken = await auth.currentUser.getIdToken();
+      headers['Authorization'] = `Bearer ${idToken}`;
+    }
+    const response = await fetchWithTimeoutAndRetry(
+      url,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ imageDataUrl: dataUrl }),
+      },
+      { timeoutMs: 25000, retries: 1 },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error((data as { error?: string }).error || `Scan failed (HTTP ${response.status}).`);
+    }
+    return data as T;
+  };
+
   const handleScanTabletPhoto = async (file: File) => {
     setScanError(null);
     setTabletScanResult(null);
     setScanningTablet(true);
     try {
-      const dataUrl = await readFileAsDataUrl(file);
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+        throw new Error('Please select a JPEG, PNG, or WebP photo.');
+      }
+      const compressed = await compressImageForScan(file, { maxDimension: 1280, maxBytes: 420 * 1024 });
+      const dataUrl = compressed.dataUrl;
+      const compressedNote = compressed.wasCompressed
+        ? `Optimized for fast scan: ${formatBytes(compressed.originalBytes)} → ${formatBytes(compressed.compressedBytes)}`
+        : `Image size: ${formatBytes(compressed.originalBytes)}`;
+
       const clarity = await checkImageClarity(dataUrl);
       if (!clarity.isClear) {
         setTabletScanResult({
@@ -732,13 +771,11 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
           searchQuery: '',
           summary: `Photo is ${clarity.reason.replace('_', ' ')} (not clearly visible). Please upload a sharper, brighter close-up of the tablet strip.`,
           previewUrl: dataUrl,
+          compressedNote,
         });
         return;
       }
-      const res = await apiFetch<TabletScanResult>('/api/scan/tablet', {
-        method: 'POST',
-        body: JSON.stringify({ imageDataUrl: dataUrl }),
-      });
+      const res = await postScanWithCompression<TabletScanResult>('/api/scan/tablet', dataUrl);
 
       // Cross-check against the FULL loaded master catalogue client-side too so OCR never falsely returns "not found"
       const combinedOcr = [res.searchQuery, res.medicineName, res.activeIngredient, res.strength]
@@ -767,6 +804,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
         ...res,
         matchedCandidates: mergedCandidates,
         previewUrl: dataUrl,
+        compressedNote,
       });
 
       if (res.isClearlyReadable && res.isMedicinePhoto) {
@@ -793,7 +831,11 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
         }
       }
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : 'Unable to scan tablet photo.');
+      setScanError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to scan tablet photo. Please try a compressed image under 500 KB.',
+      );
     } finally {
       setScanningTablet(false);
     }
@@ -804,7 +846,15 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     setRxScanResult(null);
     setScanningRx(true);
     try {
-      const dataUrl = await readFileAsDataUrl(file);
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+        throw new Error('Please select a JPEG, PNG, or WebP photo.');
+      }
+      const compressed = await compressImageForScan(file, { maxDimension: 1400, maxBytes: 480 * 1024 });
+      const dataUrl = compressed.dataUrl;
+      const compressedNote = compressed.wasCompressed
+        ? `Optimized for fast verification: ${formatBytes(compressed.originalBytes)} → ${formatBytes(compressed.compressedBytes)}`
+        : `Image size: ${formatBytes(compressed.originalBytes)}`;
+
       const clarity = await checkImageClarity(dataUrl);
       if (!clarity.isClear) {
         setRxScanResult({
@@ -816,21 +866,23 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
           warningReason:
             'Image is blurry, low-resolution, or not clearly visible. Restricted (Rx) medicine details remain blocked — please re-upload a clear photo.',
           previewUrl: dataUrl,
+          compressedNote,
         });
         return;
       }
-      const res = await apiFetch<RxScanResult>('/api/scan/prescription', {
-        method: 'POST',
-        body: JSON.stringify({ imageDataUrl: dataUrl }),
-      });
-      setRxScanResult({ ...res, previewUrl: dataUrl });
+      const res = await postScanWithCompression<RxScanResult>('/api/scan/prescription', dataUrl);
+      setRxScanResult({ ...res, previewUrl: dataUrl, compressedNote });
       if (res.verified) {
         showToast('Prescription verified — ready to order Rx medicines.');
       } else {
         showToast('Prescription not verified — you can still browse medicine details.');
       }
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : 'Unable to verify prescription photo.');
+      setScanError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to verify prescription photo. Please try a compressed image under 500 KB.',
+      );
     } finally {
       setScanningRx(false);
     }

@@ -15,6 +15,10 @@ import {
   Bell,
   Moon,
   Play,
+  Lock,
+  Mail,
+  Loader2,
+  ExternalLink,
 } from 'lucide-react';
 import type { AppUser, OrderRedirectLog, Prescription, Reminder, SavedMedicineSearch } from '../types.ts';
 import { apiFetch } from '../lib/api.ts';
@@ -27,7 +31,15 @@ import {
 } from '../lib/preferences.ts';
 import { PhoneInput } from './PhoneInput.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
-import { detectDefaultCountryCode, isValidTenDigitPhone } from '../lib/phone.ts';
+import { detectDefaultCountryCode } from '../lib/phone.ts';
+import {
+  MAX_USER_AGE,
+  normalizePhoneInput,
+  validateAge,
+  validatePasswordPolicy,
+  validatePhone,
+  validateUsername,
+} from '../lib/validation.ts';
 
 type SettingsSection = 'notifications' | 'profile' | 'privacy' | 'permissions';
 
@@ -53,13 +65,10 @@ const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
 const SNOOZE_OPTIONS = [5, 10, 15, 30];
 
 function splitPhone(raw: string | null | undefined): { code: string; digits: string } {
-  if (!raw) return { code: detectDefaultCountryCode(), digits: '' };
-  const cleaned = raw.replace(/\s+/g, '');
-  const m = /^(\+\d{1,3})(\d{10})$/.exec(cleaned);
-  if (m) return { code: m[1], digits: m[2] };
-  const onlyDigits = cleaned.replace(/\D/g, '');
-  if (onlyDigits.length === 10) return { code: detectDefaultCountryCode(), digits: onlyDigits };
-  return { code: detectDefaultCountryCode(), digits: onlyDigits.slice(-10) };
+  const defaultCode = detectDefaultCountryCode();
+  if (!raw) return { code: defaultCode, digits: '' };
+  const parsed = normalizePhoneInput(raw, defaultCode);
+  return { code: parsed.countryCode, digits: parsed.digits };
 }
 
 export function SettingsHub({
@@ -84,8 +93,14 @@ export function SettingsHub({
 
   // Personal details form state
   const avatarInputRef = useRef<HTMLInputElement>(null);
+  const initialPhone = splitPhone(user.phone);
   const initialEmergency = splitPhone(user.patientProfile?.emergencyContact);
   const [name, setName] = useState(user.name);
+  const [username, setUsername] = useState(user.username || '');
+  const [usernameStatus, setUsernameStatus] = useState<'idle' | 'checking' | 'available' | 'taken' | 'invalid'>('idle');
+  const [usernameMsg, setUsernameMsg] = useState<string | null>(null);
+  const [phoneCode, setPhoneCode] = useState(initialPhone.code);
+  const [phoneDigits, setPhoneDigits] = useState(initialPhone.digits);
   const [age, setAge] = useState(user.patientProfile?.age != null ? String(user.patientProfile.age) : '');
   const [bloodGroup, setBloodGroup] = useState(user.patientProfile?.bloodGroup || 'O+');
   const [allergies, setAllergies] = useState(user.patientProfile?.allergies || '');
@@ -96,8 +111,20 @@ export function SettingsHub({
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
 
-  // Privacy clear confirmation
+  // Email verification resend state
+  const [resendingVerify, setResendingVerify] = useState(false);
+  const [verifyFeedback, setVerifyFeedback] = useState<{ message: string; url?: string } | null>(null);
+
+  // Privacy & Security state
   const [confirmClearLocal, setConfirmClearLocal] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [changingPw, setChangingPw] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwSuccess, setPwSuccess] = useState<string | null>(null);
+  const [sendingResetLink, setSendingResetLink] = useState(false);
+  const [resetLinkMsg, setResetLinkMsg] = useState<{ message: string; url?: string } | null>(null);
 
   // Permissions state
   const [cameraState, setCameraState] = useState<'unknown' | 'granted' | 'denied' | 'unsupported'>('unknown');
@@ -107,6 +134,10 @@ export function SettingsHub({
 
   useEffect(() => {
     setName(user.name);
+    setUsername(user.username || '');
+    const ph = splitPhone(user.phone);
+    setPhoneCode(ph.code);
+    setPhoneDigits(ph.digits);
     setAge(user.patientProfile?.age != null ? String(user.patientProfile.age) : '');
     setBloodGroup(user.patientProfile?.bloodGroup || 'O+');
     setAllergies(user.patientProfile?.allergies || '');
@@ -116,6 +147,49 @@ export function SettingsHub({
     setAvatarUrl(user.avatarUrl);
     setAvatarFailed(false);
   }, [user]);
+
+  useEffect(() => {
+    const trimmed = username.trim();
+    if (!trimmed || trimmed.toLowerCase() === (user.username || '').toLowerCase()) {
+      setUsernameStatus('idle');
+      setUsernameMsg(null);
+      return;
+    }
+    const local = validateUsername(trimmed);
+    if (!local.valid) {
+      setUsernameStatus('invalid');
+      setUsernameMsg(local.error || 'Invalid username.');
+      return;
+    }
+    let cancelled = false;
+    setUsernameStatus('checking');
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await apiFetch<{ available: boolean; valid: boolean; error: string | null }>(
+          `/api/auth/check-username?username=${encodeURIComponent(trimmed)}&excludeUserId=${user.id}`,
+          {},
+          { requireAuth: false },
+        );
+        if (cancelled) return;
+        if (!res.valid) {
+          setUsernameStatus('invalid');
+          setUsernameMsg(res.error || 'Invalid username.');
+        } else if (!res.available) {
+          setUsernameStatus('taken');
+          setUsernameMsg(res.error || 'Username already taken');
+        } else {
+          setUsernameStatus('available');
+          setUsernameMsg('Username available');
+        }
+      } catch {
+        if (!cancelled) setUsernameStatus('idle');
+      }
+    }, 320);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [username, user.id, user.username]);
 
   useEffect(() => {
     if (typeof navigator === 'undefined') return;
@@ -185,9 +259,35 @@ export function SettingsHub({
       setProfileError('Name must be at least 2 characters.');
       return;
     }
-    if (emergencyDigits && !isValidTenDigitPhone(emergencyDigits)) {
-      setProfileError('Emergency contact must be a valid 10-digit number.');
+    if (username.trim()) {
+      const uCheck = validateUsername(username);
+      if (!uCheck.valid) {
+        setProfileError(uCheck.error || 'Invalid username.');
+        return;
+      }
+      if (usernameStatus === 'taken') {
+        setProfileError('Username already taken');
+        return;
+      }
+    }
+    if (phoneDigits) {
+      const phCheck = validatePhone(phoneDigits, phoneCode);
+      if (!phCheck.valid) {
+        setProfileError(phCheck.error || 'Please enter a valid mobile number.');
+        return;
+      }
+    }
+    const ageCheck = validateAge(age.trim());
+    if (!ageCheck.valid) {
+      setProfileError(ageCheck.error || `Age must be between 0 and ${MAX_USER_AGE}.`);
       return;
+    }
+    if (emergencyDigits) {
+      const emCheck = validatePhone(emergencyDigits, emergencyCode);
+      if (!emCheck.valid) {
+        setProfileError(`Emergency contact: ${emCheck.error || 'Please enter a valid mobile number.'}`);
+        return;
+      }
     }
     setSavingProfile(true);
     try {
@@ -195,9 +295,13 @@ export function SettingsHub({
         method: 'PATCH',
         body: JSON.stringify({
           name: name.trim(),
+          username: username.trim() || undefined,
+          countryCode: phoneCode,
+          phone: phoneDigits ? `${phoneCode}${phoneDigits}` : null,
           age: age.trim() === '' ? null : Number(age),
           bloodGroup,
           allergies: allergies.trim() || null,
+          emergencyCountryCode: emergencyCode,
           emergencyContact: emergencyDigits ? `${emergencyCode}${emergencyDigits}` : null,
           avatarUrl,
         }),
@@ -210,6 +314,70 @@ export function SettingsHub({
       setProfileError(err instanceof Error ? err.message : 'Unable to save profile.');
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setResendingVerify(true);
+    setVerifyFeedback(null);
+    try {
+      const res = await apiFetch<{ message: string; verificationPreviewUrl?: string }>(
+        '/api/auth/resend-verification',
+        { method: 'POST' },
+      );
+      setVerifyFeedback({ message: res.message, url: res.verificationPreviewUrl });
+    } catch (err) {
+      setVerifyFeedback({ message: err instanceof Error ? err.message : 'Unable to resend verification.' });
+    } finally {
+      setResendingVerify(false);
+    }
+  };
+
+  const handleChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setPwError(null);
+    setPwSuccess(null);
+    const pwCheck = validatePasswordPolicy(newPassword);
+    if (!pwCheck.valid) {
+      setPwError(pwCheck.error || 'New password does not meet policy requirements.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPwError('New passwords do not match.');
+      return;
+    }
+    setChangingPw(true);
+    try {
+      const res = await apiFetch<{ changed: boolean; message: string }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      setPwSuccess(res.message);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      onToast('Password updated.');
+    } catch (err) {
+      setPwError(err instanceof Error ? err.message : 'Could not change password.');
+    } finally {
+      setChangingPw(false);
+    }
+  };
+
+  const handleRequestResetLink = async () => {
+    setSendingResetLink(true);
+    setResetLinkMsg(null);
+    try {
+      const res = await apiFetch<{ message: string; resetPreviewUrl?: string }>(
+        '/api/auth/forgot-password',
+        { method: 'POST', body: JSON.stringify({ email: user.email }) },
+        { requireAuth: false },
+      );
+      setResetLinkMsg({ message: res.message, url: res.resetPreviewUrl });
+    } catch (err) {
+      setResetLinkMsg({ message: err instanceof Error ? err.message : 'Could not send reset link.' });
+    } finally {
+      setSendingResetLink(false);
     }
   };
 
@@ -286,7 +454,7 @@ export function SettingsHub({
   const sections: Array<{ id: SettingsSection; label: string; icon: typeof Volume2 }> = [
     { id: 'notifications', label: 'Notifications & Alarms', icon: BellRing },
     { id: 'profile', label: 'Personal Details', icon: UserCircle2 },
-    { id: 'privacy', label: 'Privacy Details', icon: ShieldCheck },
+    { id: 'privacy', label: 'Privacy & Security', icon: ShieldCheck },
     { id: 'permissions', label: 'Permissions', icon: KeyRound },
   ];
 
@@ -392,6 +560,39 @@ export function SettingsHub({
                 />
               </div>
               <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Username (starts with letter, unique)
+                </label>
+                <div className="relative">
+                  <input
+                    type="text"
+                    autoComplete="username"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="e.g. aarav_01"
+                    className={`w-full rounded-xl border bg-[#F8FAFC] px-3.5 py-2.5 pr-9 text-sm text-slate-900 focus:bg-white focus:outline-none ${
+                      usernameStatus === 'taken' || usernameStatus === 'invalid'
+                        ? 'border-red-400'
+                        : usernameStatus === 'available'
+                          ? 'border-emerald-500'
+                          : 'border-slate-300 focus:border-[#0D9488]'
+                    }`}
+                  />
+                  {usernameStatus === 'checking' && (
+                    <Loader2 className="absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 animate-spin text-slate-400" />
+                  )}
+                </div>
+                {usernameMsg && (
+                  <p
+                    className={`mt-1 text-[11px] font-medium ${
+                      usernameStatus === 'available' ? 'text-emerald-700' : 'text-red-600'
+                    }`}
+                  >
+                    {usernameMsg}
+                  </p>
+                )}
+              </div>
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Email (read-only)</label>
                 <input
                   type="email"
@@ -399,16 +600,60 @@ export function SettingsHub({
                   value={user.email}
                   className="w-full rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2.5 text-sm text-slate-500 cursor-not-allowed"
                 />
+                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                  {user.emailVerified ? (
+                    <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Verified
+                    </span>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1 font-semibold text-amber-700">
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                        Unverified
+                      </span>
+                      <button
+                        type="button"
+                        disabled={resendingVerify}
+                        onClick={() => void handleResendVerification()}
+                        className="font-semibold text-[#0D9488] hover:underline cursor-pointer"
+                      >
+                        {resendingVerify ? 'Sending…' : 'Send verification link'}
+                      </button>
+                    </>
+                  )}
+                </div>
+                {verifyFeedback && (
+                  <p className="mt-1 text-[11px] text-slate-600">
+                    {verifyFeedback.message}{' '}
+                    {verifyFeedback.url && (
+                      <a href={verifyFeedback.url} className="font-semibold text-[#0D9488] underline">
+                        Verify now
+                      </a>
+                    )}
+                  </p>
+                )}
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Age</label>
+                <PhoneInput
+                  id="settings-phone"
+                  name="phone"
+                  label="Mobile Number (10 digits)"
+                  countryCode={phoneCode}
+                  onCountryCodeChange={setPhoneCode}
+                  digits={phoneDigits}
+                  onDigitsChange={setPhoneDigits}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Age (max {MAX_USER_AGE})</label>
                 <input
                   type="number"
                   min={0}
-                  max={120}
+                  max={MAX_USER_AGE}
                   value={age}
                   onChange={(e) => setAge(e.target.value)}
-                  placeholder="Enter your age"
+                  placeholder={`0–${MAX_USER_AGE}`}
                   className="w-full rounded-xl border border-slate-300 bg-[#F8FAFC] px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -442,6 +687,7 @@ export function SettingsHub({
             <div className="max-w-md">
               <PhoneInput
                 id="settings-emergency"
+                name="emergencyContact"
                 label="Emergency Contact (10 digits)"
                 countryCode={emergencyCode}
                 onCountryCodeChange={setEmergencyCode}
@@ -576,6 +822,105 @@ export function SettingsHub({
                 </button>
               )}
             </div>
+          </div>
+
+          {/* Integrated Security Section (Change Password & Single-Use Reset Link) */}
+          <div className="rounded-2xl border border-slate-200 bg-[#F8FAFC] p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-50 text-[#0D9488]">
+                  <Lock className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="font-display text-base font-bold text-slate-900">Account Security &amp; Password</h3>
+                  <p className="text-xs text-slate-500">
+                    Passwords require 8+ chars, uppercase, lowercase, number, and special character.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={sendingResetLink}
+                onClick={() => void handleRequestResetLink()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
+              >
+                <Mail className="h-3.5 w-3.5" />
+                <span>{sendingResetLink ? 'Generating…' : 'Email Reset Link'}</span>
+              </button>
+            </div>
+
+            {resetLinkMsg && (
+              <div className="rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2.5 text-xs text-teal-900 flex flex-wrap items-center justify-between gap-2">
+                <span>{resetLinkMsg.message}</span>
+                {resetLinkMsg.url && (
+                  <a
+                    href={resetLinkMsg.url}
+                    className="inline-flex items-center gap-1 font-semibold text-[#0D9488] underline"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    Open Reset Page
+                  </a>
+                )}
+              </div>
+            )}
+
+            {pwError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                {pwError}
+              </div>
+            )}
+            {pwSuccess && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800 flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                <span>{pwSuccess}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleChangePassword} className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <input
+                type="password"
+                name="currentPassword"
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Current Password (if set)"
+                className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
+              />
+              <input
+                type="password"
+                name="newPassword"
+                required
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="New Strong Password"
+                className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
+              />
+              <input
+                type="password"
+                name="confirmNewPassword"
+                required
+                autoComplete="new-password"
+                value={confirmNewPassword}
+                onChange={(e) => setConfirmNewPassword(e.target.value)}
+                placeholder="Confirm New Password"
+                className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
+              />
+              <div className="md:col-span-3 flex items-center justify-between gap-3 pt-1">
+                <span className="text-[11px] text-slate-500">
+                  {validatePasswordPolicy(newPassword).valid
+                    ? 'Password meets all security requirements.'
+                    : 'Include uppercase, lowercase, number, and symbol (min 8 chars).'}
+                </span>
+                <button
+                  type="submit"
+                  disabled={changingPw || !validatePasswordPolicy(newPassword).valid || newPassword !== confirmNewPassword}
+                  className="rounded-xl bg-[#0D9488] px-5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {changingPw ? 'Updating…' : 'Change Password'}
+                </button>
+              </div>
+            </form>
           </div>
         </section>
       )}

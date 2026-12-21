@@ -10,8 +10,15 @@ export interface AuthContext {
   uid: string;
   email: string;
   name?: string;
-  role: 'PATIENT' | 'DOCTOR' | null;
+  role: 'PATIENT' | 'DOCTOR' | 'ADMIN' | null;
+  status?: 'ACTIVE' | 'SUSPENDED';
   source: 'firebase' | 'session';
+}
+
+function normalizeRole(raw: string | null | undefined): 'PATIENT' | 'DOCTOR' | 'ADMIN' {
+  if (raw === 'ADMIN') return 'ADMIN';
+  if (raw === 'DOCTOR') return 'DOCTOR';
+  return 'PATIENT';
 }
 
 export interface AuthRequest extends Request {
@@ -51,6 +58,7 @@ export const requireAuth = async (
             email: users.email,
             name: users.name,
             role: users.role,
+            status: users.status,
           })
           .from(users)
           .where(eq(users.id, payload.userId))
@@ -62,12 +70,18 @@ export const requireAuth = async (
         return;
       }
 
+      if (dbUser.status === 'SUSPENDED') {
+        res.status(403).json({ error: 'Your account has been suspended. Contact support.' });
+        return;
+      }
+
       req.auth = {
         userId: dbUser.id,
         uid: dbUser.uid,
         email: dbUser.email,
         name: dbUser.name,
-        role: dbUser.role === 'DOCTOR' ? 'DOCTOR' : 'PATIENT',
+        role: normalizeRole(dbUser.role),
+        status: dbUser.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
         source: 'session',
       };
       next();
@@ -105,18 +119,25 @@ export const requireAuth = async (
           email: users.email,
           name: users.name,
           role: users.role,
+          status: users.status,
         })
         .from(users)
         .where(eq(users.uid, decoded.uid))
         .limit(1),
     );
 
+    if (dbUser?.status === 'SUSPENDED') {
+      res.status(403).json({ error: 'Your account has been suspended. Contact support.' });
+      return;
+    }
+
     req.auth = {
       userId: dbUser?.id ?? null,
       uid: decoded.uid,
       email: dbUser?.email ?? email,
       name: dbUser?.name ?? decoded.name,
-      role: dbUser ? (dbUser.role === 'DOCTOR' ? 'DOCTOR' : 'PATIENT') : null,
+      role: dbUser ? normalizeRole(dbUser.role) : null,
+      status: dbUser?.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
       source: 'firebase',
     };
     next();
@@ -144,7 +165,7 @@ export const requireRegistered = (
   next();
 };
 
-export const requireRole = (role: 'PATIENT' | 'DOCTOR') => {
+export const requireRole = (role: 'PATIENT' | 'DOCTOR' | 'ADMIN') => {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
     if (!req.auth || req.auth.userId === null) {
       res.status(401).json({ error: 'Unauthorized' });

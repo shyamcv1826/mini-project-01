@@ -4,12 +4,18 @@ const secretBytes = process.env['SESSION_SECRET']
   ? Buffer.from(process.env['SESSION_SECRET'], 'utf8')
   : crypto.randomBytes(32);
 
+export type SessionRole = 'PATIENT' | 'DOCTOR' | 'ADMIN';
+
 export interface SessionPayload {
   userId: number;
   uid: string;
   email: string;
-  role: 'PATIENT' | 'DOCTOR';
+  role: SessionRole;
   exp: number;
+}
+
+export function hashToken(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
 }
 
 export function hashSecret(plain: string): string {
@@ -71,7 +77,7 @@ export function verifySessionToken(token: string): SessionPayload | null {
     if (decoded.exp < Math.floor(Date.now() / 1000)) {
       return null;
     }
-    if (decoded.role !== 'PATIENT' && decoded.role !== 'DOCTOR') {
+    if (decoded.role !== 'PATIENT' && decoded.role !== 'DOCTOR' && decoded.role !== 'ADMIN') {
       return null;
     }
     return decoded;

@@ -1,3 +1,10 @@
+import {
+  getPhoneRuleForCountry,
+  normalizePhoneInput,
+  sanitizePhoneDigits,
+  validatePhone,
+} from './validation.ts';
+
 export interface CountryOption {
   iso: string;
   name: string;
@@ -63,10 +70,13 @@ export function detectDefaultCountryCode(): string {
   return '+91';
 }
 
-export function sanitizeTenDigits(raw: string): string {
-  return raw.replace(/\D/g, '').slice(0, 10);
+export function sanitizeTenDigits(raw: string, countryCode = '+91'): string {
+  return sanitizePhoneDigits(raw, countryCode);
 }
 
-export function isValidTenDigitPhone(digits: string): boolean {
-  return /^\d{10}$/.test(digits);
+export function isValidTenDigitPhone(digits: string, countryCode = '+91'): boolean {
+  return validatePhone(digits, countryCode).valid;
 }
+
+export { getPhoneRuleForCountry, normalizePhoneInput, sanitizePhoneDigits, validatePhone };
+

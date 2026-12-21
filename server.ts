@@ -5,18 +5,22 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
-import { and, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, ilike, isNull, ne, or, sql } from 'drizzle-orm';
 import { db, withDbRetry } from './src/db/index.ts';
 import {
+  adminAuditLogs,
   doseLogs,
   medicines,
   orderRedirectLogs,
+  orders,
   otpChallenges,
+  passwordResetTokens,
   patientProfiles,
   prescriptions,
   reminders,
   savedMedicineSearches,
   stockLogs,
+  systemSettings,
   users,
 } from './src/db/schema.ts';
 import { SEED_MEDICINES } from './src/db/seedData.ts';
@@ -29,12 +33,21 @@ import {
 } from './src/lib/medicineImages.ts';
 import {
   hashSecret,
+  hashToken,
   signPhoneVerifyToken,
   signSessionToken,
   verifyPhoneVerifyToken,
   verifySecret,
 } from './src/lib/session.ts';
 import { isValidPharmacyUrl } from './src/lib/pharmacies.ts';
+import {
+  sanitizeCsvCell,
+  validateAge,
+  validateEmail as validateEmailStrict,
+  validateFullPhoneString,
+  validatePasswordPolicy,
+  validateUsername,
+} from './src/lib/validation.ts';
 import {
   requireAuth,
   requireRegistered,
@@ -134,6 +147,37 @@ async function ensureSeeded(): Promise<void> {
             );
           }
         }
+
+        // Backfill inventory pricing/stock/expiry for medicines missing expiryDate
+        const medsMissingMeta = await withDbRetry(() =>
+          db
+            .select({
+              id: medicines.id,
+              name: medicines.name,
+              dosageForm: medicines.dosageForm,
+              isRxRequired: medicines.isRxRequired,
+              expiryDate: medicines.expiryDate,
+            })
+            .from(medicines)
+            .where(isNull(medicines.expiryDate)),
+        );
+        for (let i = 0; i < medsMissingMeta.length; i++) {
+          const m = medsMissingMeta[i];
+          const basePrice = m.dosageForm === 'Inhaler' ? 360 : m.dosageForm === 'Syrup' ? 145 : m.dosageForm === 'Drops' ? 115 : m.isRxRequired ? 185 : 65;
+          const price = basePrice + ((m.id * 17) % 95);
+          // Give a realistic spread of in-stock, low-stock, and expiring-soon dates for live inventory alerts
+          const stockQuantity = i % 9 === 0 ? 6 : i % 13 === 0 ? 3 : 28 + ((m.id * 7) % 85);
+          const lowStockThreshold = 10;
+          const expiryOffsetDays = i % 11 === 0 ? 18 : i % 17 === 0 ? -5 : 180 + ((m.id * 29) % 480);
+          const exp = new Date(Date.now() + expiryOffsetDays * 24 * 60 * 60 * 1000);
+          const expiryDate = formatLocalDateISO(exp);
+          await withDbRetry(() =>
+            db
+              .update(medicines)
+              .set({ price, stockQuantity, lowStockThreshold, expiryDate })
+              .where(eq(medicines.id, m.id)),
+          );
+        }
       } catch (err) {
         seedPromise = null;
         console.error('Database seed failed:', err);
@@ -151,9 +195,12 @@ async function fetchFullUser(userId: number) {
         id: users.id,
         uid: users.uid,
         email: users.email,
+        username: users.username,
         phone: users.phone,
         name: users.name,
         role: users.role,
+        status: users.status,
+        emailVerified: users.emailVerified,
         avatarUrl: users.avatarUrl,
       })
       .from(users)
@@ -178,8 +225,190 @@ async function fetchFullUser(userId: number) {
       .limit(1),
   );
 
-  return { ...userRow, role: 'PATIENT' as const, patientProfile: patientProfile ?? null };
+  const normalizedRole = userRow.role === 'ADMIN' ? ('ADMIN' as const) : ('PATIENT' as const);
+  return {
+    ...userRow,
+    role: normalizedRole,
+    patientProfile: patientProfile ?? null,
+  };
 }
+
+function isAdminEnvConfigured(): boolean {
+  const envPw = process.env['ADMIN_PASSWORD']?.trim();
+  return Boolean(envPw && envPw.length >= 6);
+}
+
+function timingSafeCompareText(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+async function countAdminUsers(): Promise<number> {
+  const [row] = await withDbRetry(() =>
+    db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(users)
+      .where(eq(users.role, 'ADMIN')),
+  );
+  return Number(row?.count ?? 0);
+}
+
+async function logAdminAction(
+  auth: AuthRequest['auth'],
+  action: string,
+  entityType: string,
+  entityId?: string | number | null,
+  details?: string,
+) {
+  try {
+    await db.insert(adminAuditLogs).values({
+      adminUserId: auth?.userId ?? null,
+      adminEmail: auth?.email ?? 'admin@medibridge.local',
+      action,
+      entityType,
+      entityId: entityId !== undefined && entityId !== null ? String(entityId) : null,
+      details: details ?? null,
+    });
+  } catch (err) {
+    console.warn('Audit log write skipped:', err);
+  }
+}
+
+interface ResendDispatchResult {
+  ok: boolean;
+  reason?: 'not_configured' | 'api_error' | 'network_error';
+  status?: number;
+  errorMessage?: string;
+}
+
+function escapeHtml(value: string): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function maskEmailForLog(email: string): string {
+  const [local = '', domain = ''] = String(email || '').split('@');
+  if (!domain) return '***';
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}***@${domain}`;
+}
+
+async function sendEmailViaResend(
+  to: string,
+  subject: string,
+  html: string,
+): Promise<ResendDispatchResult> {
+  const apiKey = process.env['RESEND_API_KEY']?.trim();
+  const from =
+    process.env['RESEND_FROM_EMAIL']?.trim() ||
+    process.env['EMAIL_FROM']?.trim() ||
+    'MediBridge <onboarding@resend.dev>';
+
+  if (!apiKey) {
+    console.warn(
+      '[Resend] Skipped email dispatch: RESEND_API_KEY is not set in the server environment.',
+    );
+    return { ok: false, reason: 'not_configured' };
+  }
+
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ from, to: [to], subject, html }),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    const rawText = await res.text();
+    let parsed: { id?: string; message?: string; name?: string } | null = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!res.ok) {
+      const safeErr =
+        parsed?.message || parsed?.name || rawText.slice(0, 200) || `HTTP ${res.status}`;
+      console.error(
+        `[Resend] Email dispatch failed (status=${res.status}, from="${from}", to="${maskEmailForLog(to)}"): ${safeErr}`,
+      );
+      return {
+        ok: false,
+        reason: 'api_error',
+        status: res.status,
+        errorMessage: safeErr,
+      };
+    }
+
+    console.info(
+      `[Resend] Email dispatched (id=${parsed?.id || 'unknown'}, from="${from}", to="${maskEmailForLog(to)}")`,
+    );
+    return { ok: true };
+  } catch (err) {
+    const safeMessage = err instanceof Error ? err.message : 'Unknown network error';
+    console.error(
+      `[Resend] Network error dispatching email (from="${from}", to="${maskEmailForLog(to)}"): ${safeMessage}`,
+    );
+    return { ok: false, reason: 'network_error', errorMessage: safeMessage };
+  }
+}
+
+function getAppBaseUrl(req: express.Request): string {
+  const configured = process.env['APP_URL']?.trim();
+  if (configured) return configured.replace(/\/$/, '');
+  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http';
+  const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || `localhost:${PORT}`;
+  return `${proto}://${host}`;
+}
+
+function csvRow(cells: unknown[]): string {
+  return cells.map((c) => sanitizeCsvCell(c)).join(',');
+}
+
+const VALID_ORDER_STATUSES = ['Pending', 'Confirmed', 'Processing', 'Dispatched', 'Delivered', 'Cancelled'] as const;
+const MAX_MED_IMAGE_BYTES = 1_500_000;
+
+function sanitizeMedicineImageInput(raw: unknown, dosageForm: string): string {
+  if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('data:image/') && trimmed.length <= MAX_MED_IMAGE_BYTES && parseImageDataUrl(trimmed)) {
+      return trimmed;
+    }
+    if (isAllowedMedicineImageUrl(trimmed)) {
+      return resolveMedicineImage(trimmed, dosageForm);
+    }
+  }
+  return getLocalMedicineImageForForm(dosageForm);
+}
+
+async function isUsernameTaken(usernameLower: string, excludeUserId?: number): Promise<boolean> {
+  const rows = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(
+      excludeUserId
+        ? and(eq(users.usernameLower, usernameLower), ne(users.id, excludeUserId))
+        : eq(users.usernameLower, usernameLower),
+    )
+    .limit(1);
+  return rows.length > 0;
+}
+
+void systemSettings;
+void asc;
+void gt;
 
 function normalizeEmail(raw: unknown): string {
   return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -474,74 +703,168 @@ async function startServer() {
 
   // ==================== AUTH ROUTES ====================
 
-  // Register via Email/Password
+  // Live username availability check
+  app.get('/api/auth/check-username', async (req, res) => {
+    try {
+      const rawUsername = typeof req.query['username'] === 'string' ? req.query['username'] : '';
+      const excludeUserId = req.query['excludeUserId'] ? Number(req.query['excludeUserId']) : undefined;
+      const check = validateUsername(rawUsername);
+      if (!check.valid) {
+        res.json({ available: false, valid: false, error: check.error });
+        return;
+      }
+      const taken = await isUsernameTaken(check.lower, excludeUserId && Number.isInteger(excludeUserId) ? excludeUserId : undefined);
+      res.json({
+        available: !taken,
+        valid: true,
+        error: taken ? 'Username already taken' : null,
+      });
+    } catch (error) {
+      console.error('Username check failed:', error);
+      res.status(500).json({ error: 'Unable to check username right now.' });
+    }
+  });
+
+  // Register via Email/Password with strict validation + unique username + email verification token
   app.post('/api/auth/register', async (req, res) => {
     try {
       await ensureSeeded();
       const body = req.body ?? {};
       const role = 'PATIENT' as const;
-      const email = normalizeEmail(body.email);
       const name = typeof body.name === 'string' ? body.name.trim() : '';
-      const phone = normalizePhone(body.phone);
+      const emailCheck = validateEmailStrict(body.email);
+      const usernameCheck = validateUsername(body.username);
       const password = typeof body.password === 'string' ? body.password : '';
+      const passwordCheck = validatePasswordPolicy(password);
+      const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+      const ageCheck = validateAge(body.age);
 
       if (!name || name.length < 2) {
         res.status(400).json({ error: 'Please enter your full name.' });
         return;
       }
-      if (!email || !email.includes('@')) {
-        res.status(400).json({ error: 'Please enter a valid email address.' });
+      if (!usernameCheck.valid) {
+        res.status(400).json({ error: usernameCheck.error });
         return;
       }
-      if (password.length < 8) {
-        res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      if (!emailCheck.valid) {
+        res.status(400).json({ error: emailCheck.error });
+        return;
+      }
+      if (!passwordCheck.valid) {
+        res.status(400).json({ error: passwordCheck.error });
+        return;
+      }
+      if (!ageCheck.valid) {
+        res.status(400).json({ error: ageCheck.error });
         return;
       }
 
-      const existing = await db
+      let normalizedPhone: string | null = null;
+      const phoneCountryCode = typeof body.countryCode === 'string' && body.countryCode.trim() ? body.countryCode.trim() : '+91';
+      if (rawPhone) {
+        const phoneCheck = validateFullPhoneString(rawPhone, phoneCountryCode);
+        if (!phoneCheck.valid) {
+          res.status(400).json({ error: phoneCheck.error, field: 'phone' });
+          return;
+        }
+        normalizedPhone = phoneCheck.e164;
+      }
+
+      const rawEmergency =
+        typeof body.emergencyContact === 'string'
+          ? body.emergencyContact.trim()
+          : typeof body.emergencyPhone === 'string'
+            ? body.emergencyPhone.trim()
+            : '';
+      const emergencyCountryCode =
+        typeof body.emergencyCountryCode === 'string' && body.emergencyCountryCode.trim()
+          ? body.emergencyCountryCode.trim()
+          : phoneCountryCode;
+      let normalizedEmergency: string | null = null;
+      if (rawEmergency) {
+        const emergencyCheck = validateFullPhoneString(rawEmergency, emergencyCountryCode);
+        if (!emergencyCheck.valid) {
+          res.status(400).json({
+            error: `Emergency contact: ${emergencyCheck.error}`,
+            field: 'emergencyContact',
+          });
+          return;
+        }
+        normalizedEmergency = emergencyCheck.e164;
+      }
+
+      const existingEmail = await db
         .select({ id: users.id })
         .from(users)
-        .where(eq(users.email, email))
+        .where(eq(users.email, emailCheck.normalized))
         .limit(1);
 
-      if (existing.length > 0) {
+      if (existingEmail.length > 0) {
         res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+        return;
+      }
+
+      const taken = await isUsernameTaken(usernameCheck.lower);
+      if (taken) {
+        res.status(409).json({ error: 'Username already taken' });
         return;
       }
 
       const uid = `local_${crypto.randomUUID()}`;
       const passwordHash = hashSecret(password);
+      const rawVerifyToken = crypto.randomBytes(24).toString('hex');
+      const verifyTokenHash = hashToken(rawVerifyToken);
+      const verifyExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
-      const [newUser] = await db
-        .insert(users)
-        .values({
-          uid,
-          email,
-          phone: phone || null,
-          passwordHash,
-          name,
-          role,
-        })
-        .returning({ id: users.id, uid: users.uid, email: users.email, role: users.role });
+      const newUser = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(78123456)`);
+        const dup = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.usernameLower, usernameCheck.lower))
+          .limit(1);
+        if (dup.length > 0) {
+          throw new Error('USERNAME_TAKEN');
+        }
+        const [inserted] = await tx
+          .insert(users)
+          .values({
+            uid,
+            email: emailCheck.normalized,
+            username: usernameCheck.normalized,
+            usernameLower: usernameCheck.lower,
+            phone: normalizedPhone,
+            passwordHash,
+            name,
+            role,
+            status: 'ACTIVE',
+            emailVerified: false,
+            emailVerificationTokenHash: verifyTokenHash,
+            emailVerificationExpiresAt: verifyExpiresAt,
+          })
+          .returning({ id: users.id, uid: users.uid, email: users.email, role: users.role });
+        return inserted;
+      });
 
-      const ageNum =
-        body.age !== undefined && body.age !== '' && !Number.isNaN(Number(body.age))
-          ? Math.max(0, Math.min(130, Math.floor(Number(body.age))))
-          : null;
       const preferredLanguage = ['en', 'hi', 'kn'].includes(body.preferredLanguage) ? body.preferredLanguage : 'en';
 
       await db.insert(patientProfiles).values({
         userId: newUser.id,
-        age: ageNum,
+        age: ageCheck.value,
         bloodGroup: typeof body.bloodGroup === 'string' && body.bloodGroup.trim() ? body.bloodGroup.trim() : null,
-        emergencyContact:
-          typeof body.emergencyContact === 'string' && body.emergencyContact.trim()
-            ? body.emergencyContact.trim()
-            : null,
+        emergencyContact: normalizedEmergency,
         allergies: typeof body.allergies === 'string' && body.allergies.trim() ? body.allergies.trim() : null,
         preferredLanguage,
         dashboardTemplate: 'clinical',
       });
+
+      const verifyUrl = `${getAppBaseUrl(req)}/?verifyEmailToken=${encodeURIComponent(rawVerifyToken)}`;
+      const emailResult = await sendEmailViaResend(
+        newUser.email,
+        'Verify your MediBridge email',
+        `<p>Hello ${escapeHtml(name)},</p><p>Please verify your MediBridge email address by clicking the link below (valid for 24 hours):</p><p><a href="${verifyUrl}">Verify Email Address</a></p>`,
+      );
 
       const token = signSessionToken({
         userId: newUser.id,
@@ -551,41 +874,60 @@ async function startServer() {
       });
 
       const fullUser = await fetchFullUser(newUser.id);
-      res.status(201).json({ token, user: fullUser });
+      res.status(201).json({
+        token,
+        user: fullUser,
+        emailVerificationSent: emailResult.ok,
+        verificationPreviewUrl: emailResult.ok ? undefined : verifyUrl,
+      });
     } catch (error) {
+      if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
+        res.status(409).json({ error: 'Username already taken' });
+        return;
+      }
       console.error('Registration failed:', error);
       res.status(500).json({ error: 'Registration failed. Please try again.' });
     }
   });
 
-  // Login via Email/Password
+  // Login via Email or Username + Password (consistent normalization & scrypt verification)
   app.post('/api/auth/login', async (req, res) => {
     try {
       await ensureSeeded();
-      const email = normalizeEmail(req.body?.email);
+      const rawIdentifier = String(req.body?.identifier ?? req.body?.email ?? '').trim().toLowerCase();
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-      if (!email || !password) {
-        res.status(400).json({ error: 'Email and password are required.' });
+      if (!rawIdentifier || !password) {
+        res.status(400).json({ error: 'Email/username and password are required.' });
         return;
       }
 
       const [userRow] = await db
         .select()
         .from(users)
-        .where(eq(users.email, email))
+        .where(
+          rawIdentifier.includes('@')
+            ? eq(users.email, rawIdentifier)
+            : or(eq(users.usernameLower, rawIdentifier), eq(users.email, rawIdentifier)),
+        )
         .limit(1);
 
       if (!userRow || !userRow.passwordHash || !verifySecret(password, userRow.passwordHash)) {
-        res.status(401).json({ error: 'Invalid email or password.' });
+        res.status(401).json({ error: 'Invalid email/username or password.' });
         return;
       }
 
+      if (userRow.status === 'SUSPENDED') {
+        res.status(403).json({ error: 'Your account has been suspended. Please contact the administrator.' });
+        return;
+      }
+
+      const sessionRole = userRow.role === 'ADMIN' ? ('ADMIN' as const) : ('PATIENT' as const);
       const token = signSessionToken({
         userId: userRow.id,
         uid: userRow.uid,
         email: userRow.email,
-        role: 'PATIENT',
+        role: sessionRole,
       });
 
       const fullUser = await fetchFullUser(userRow.id);
@@ -593,6 +935,86 @@ async function startServer() {
     } catch (error) {
       console.error('Login failed:', error);
       res.status(500).json({ error: 'Sign in failed. Please try again.' });
+    }
+  });
+
+  // Verify email address using single-use token
+  app.post('/api/auth/verify-email', async (req, res) => {
+    try {
+      const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      if (!rawToken || rawToken.length < 16) {
+        res.status(400).json({ error: 'Invalid email verification link.' });
+        return;
+      }
+      const tokenHash = hashToken(rawToken);
+      const [userRow] = await db
+        .select()
+        .from(users)
+        .where(eq(users.emailVerificationTokenHash, tokenHash))
+        .limit(1);
+
+      if (!userRow || !userRow.emailVerificationExpiresAt || userRow.emailVerificationExpiresAt.getTime() < Date.now()) {
+        res.status(400).json({ error: 'Verification link is invalid or has expired.' });
+        return;
+      }
+
+      await db
+        .update(users)
+        .set({
+          emailVerified: true,
+          emailVerificationTokenHash: null,
+          emailVerificationExpiresAt: null,
+        })
+        .where(eq(users.id, userRow.id));
+
+      res.json({ verified: true, message: 'Email verified successfully.' });
+    } catch (error) {
+      console.error('Email verification failed:', error);
+      res.status(500).json({ error: 'Unable to verify email right now.' });
+    }
+  });
+
+  // Resend verification email link for logged-in user
+  app.post('/api/auth/resend-verification', requireAuth, requireRegistered, async (req: AuthRequest, res) => {
+    try {
+      const userId = req.auth!.userId!;
+      const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+      if (!userRow) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (userRow.emailVerified) {
+        res.json({ alreadyVerified: true, message: 'Your email is already verified.' });
+        return;
+      }
+      const rawVerifyToken = crypto.randomBytes(24).toString('hex');
+      await db
+        .update(users)
+        .set({
+          emailVerificationTokenHash: hashToken(rawVerifyToken),
+          emailVerificationExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        })
+        .where(eq(users.id, userId));
+
+      const verifyUrl = `${getAppBaseUrl(req)}/?verifyEmailToken=${encodeURIComponent(rawVerifyToken)}`;
+      const emailResult = await sendEmailViaResend(
+        userRow.email,
+        'Verify your MediBridge email',
+        `<p>Hello ${escapeHtml(userRow.name)},</p><p>Click below to verify your email (valid for 24 hours):</p><p><a href="${verifyUrl}">Verify Email Address</a></p>`,
+      );
+      res.json({
+        sent: true,
+        delivery: emailResult.ok ? 'email' : 'preview',
+        verificationPreviewUrl: emailResult.ok ? undefined : verifyUrl,
+        message: emailResult.ok
+          ? 'Verification link sent to your email address.'
+          : emailResult.reason === 'not_configured'
+            ? 'Email delivery is not configured here. Use the verification link below to verify your email now.'
+            : 'Email delivery failed (check server logs for details). Use the verification link below to verify your email now.',
+      });
+    } catch (error) {
+      console.error('Resend verification failed:', error);
+      res.status(500).json({ error: 'Unable to send verification link.' });
     }
   });
 
@@ -830,6 +1252,32 @@ async function startServer() {
         return;
       }
 
+      const ageCheck = validateAge(body.age);
+      if (!ageCheck.valid) {
+        res.status(400).json({ error: ageCheck.error, field: 'age' });
+        return;
+      }
+      const rawOtpEmergency =
+        typeof body.emergencyContact === 'string'
+          ? body.emergencyContact.trim()
+          : typeof body.emergencyPhone === 'string'
+            ? body.emergencyPhone.trim()
+            : '';
+      let normalizedOtpEmergency: string | null = null;
+      if (rawOtpEmergency) {
+        const emCheck = validateFullPhoneString(
+          rawOtpEmergency,
+          typeof body.emergencyCountryCode === 'string' && body.emergencyCountryCode.trim()
+            ? body.emergencyCountryCode.trim()
+            : '+91',
+        );
+        if (!emCheck.valid) {
+          res.status(400).json({ error: `Emergency contact: ${emCheck.error}`, field: 'emergencyContact' });
+          return;
+        }
+        normalizedOtpEmergency = emCheck.e164;
+      }
+
       const uid = `otp_${crypto.randomUUID()}`;
       const [newUser] = await db
         .insert(users)
@@ -843,20 +1291,14 @@ async function startServer() {
         })
         .returning({ id: users.id, uid: users.uid, email: users.email });
 
-      const ageNum =
-        body.age !== undefined && body.age !== '' && !Number.isNaN(Number(body.age))
-          ? Math.max(0, Math.min(130, Math.floor(Number(body.age))))
-          : null;
+      const ageNum = ageCheck.value;
       const preferredLanguage = ['en', 'hi', 'kn'].includes(body.preferredLanguage) ? body.preferredLanguage : 'en';
 
       await db.insert(patientProfiles).values({
         userId: newUser.id,
         age: ageNum,
         bloodGroup: typeof body.bloodGroup === 'string' && body.bloodGroup.trim() ? body.bloodGroup.trim() : null,
-        emergencyContact:
-          typeof body.emergencyContact === 'string' && body.emergencyContact.trim()
-            ? body.emergencyContact.trim()
-            : null,
+        emergencyContact: normalizedOtpEmergency,
         preferredLanguage,
         dashboardTemplate: 'clinical',
       });
@@ -924,7 +1366,56 @@ async function startServer() {
       const name = typeof body.name === 'string' && body.name.trim()
         ? body.name.trim()
         : (req.auth.name || 'MediBridge User');
-      const phone = normalizePhone(body.phone);
+      const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+      const onboardCountryCode = typeof body.countryCode === 'string' && body.countryCode.trim() ? body.countryCode.trim() : '+91';
+      let phone: string | null = null;
+      if (rawPhone) {
+        const phoneCheck = validateFullPhoneString(rawPhone, onboardCountryCode);
+        if (!phoneCheck.valid) {
+          res.status(400).json({ error: phoneCheck.error, field: 'phone' });
+          return;
+        }
+        phone = phoneCheck.e164;
+      }
+      const rawOnboardEmergency =
+        typeof body.emergencyContact === 'string'
+          ? body.emergencyContact.trim()
+          : typeof body.emergencyPhone === 'string'
+            ? body.emergencyPhone.trim()
+            : '';
+      const onboardEmergencyCode =
+        typeof body.emergencyCountryCode === 'string' && body.emergencyCountryCode.trim()
+          ? body.emergencyCountryCode.trim()
+          : onboardCountryCode;
+      let onboardEmergency: string | null = null;
+      if (rawOnboardEmergency) {
+        const emCheck = validateFullPhoneString(rawOnboardEmergency, onboardEmergencyCode);
+        if (!emCheck.valid) {
+          res.status(400).json({ error: `Emergency contact: ${emCheck.error}`, field: 'emergencyContact' });
+          return;
+        }
+        onboardEmergency = emCheck.e164;
+      }
+      const ageCheck = validateAge(body.age);
+      if (!ageCheck.valid) {
+        res.status(400).json({ error: ageCheck.error });
+        return;
+      }
+      let usernameVal: string | null = null;
+      let usernameLowerVal: string | null = null;
+      if (typeof body.username === 'string' && body.username.trim()) {
+        const uCheck = validateUsername(body.username);
+        if (!uCheck.valid) {
+          res.status(400).json({ error: uCheck.error });
+          return;
+        }
+        if (await isUsernameTaken(uCheck.lower)) {
+          res.status(409).json({ error: 'Username already taken' });
+          return;
+        }
+        usernameVal = uCheck.normalized;
+        usernameLowerVal = uCheck.lower;
+      }
       const email = req.auth.email;
 
       if (!email) {
@@ -942,7 +1433,7 @@ async function startServer() {
       if (existingByEmail) {
         await db
           .update(users)
-          .set({ uid: req.auth.uid })
+          .set({ uid: req.auth.uid, emailVerified: true })
           .where(eq(users.id, existingByEmail.id));
         const fullUser = await fetchFullUser(existingByEmail.id);
         res.json({ user: fullUser });
@@ -954,26 +1445,23 @@ async function startServer() {
         .values({
           uid: req.auth.uid,
           email: email.toLowerCase(),
-          phone: phone || null,
+          username: usernameVal,
+          usernameLower: usernameLowerVal,
+          phone,
           name,
           role,
+          status: 'ACTIVE',
+          emailVerified: true,
         })
         .returning({ id: users.id });
 
-      const ageNum =
-        body.age !== undefined && body.age !== '' && !Number.isNaN(Number(body.age))
-          ? Math.max(0, Math.min(130, Math.floor(Number(body.age))))
-          : null;
       const preferredLanguage = ['en', 'hi', 'kn'].includes(body.preferredLanguage) ? body.preferredLanguage : 'en';
 
       await db.insert(patientProfiles).values({
         userId: created.id,
-        age: ageNum,
+        age: ageCheck.value,
         bloodGroup: typeof body.bloodGroup === 'string' && body.bloodGroup.trim() ? body.bloodGroup.trim() : null,
-        emergencyContact:
-          typeof body.emergencyContact === 'string' && body.emergencyContact.trim()
-            ? body.emergencyContact.trim()
-            : null,
+        emergencyContact: onboardEmergency,
         allergies: typeof body.allergies === 'string' && body.allergies.trim() ? body.allergies.trim() : null,
         preferredLanguage,
         dashboardTemplate: 'clinical',
@@ -987,7 +1475,7 @@ async function startServer() {
     }
   });
 
-  // Update patient profile (e.g. assign doctor, update allergies/emergency contact)
+  // Update patient profile (username uniqueness, phone validation, age max 100, avatar)
   app.patch('/api/patient/profile', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
     try {
       const userId = req.auth!.userId!;
@@ -996,10 +1484,33 @@ async function startServer() {
         updatedAt: new Date(),
       };
       if (body.bloodGroup !== undefined) update.bloodGroup = String(body.bloodGroup || '').trim() || null;
-      if (body.emergencyContact !== undefined) update.emergencyContact = String(body.emergencyContact || '').trim() || null;
+      if (body.emergencyContact !== undefined || body.emergencyPhone !== undefined) {
+        const rawEmergency = String(body.emergencyContact ?? body.emergencyPhone ?? '').trim();
+        if (!rawEmergency) {
+          update.emergencyContact = null;
+        } else {
+          const emCode =
+            typeof body.emergencyCountryCode === 'string' && body.emergencyCountryCode.trim()
+              ? body.emergencyCountryCode.trim()
+              : typeof body.countryCode === 'string' && body.countryCode.trim()
+                ? body.countryCode.trim()
+                : '+91';
+          const emCheck = validateFullPhoneString(rawEmergency, emCode);
+          if (!emCheck.valid) {
+            res.status(400).json({ error: `Emergency contact: ${emCheck.error}`, field: 'emergencyContact' });
+            return;
+          }
+          update.emergencyContact = emCheck.e164;
+        }
+      }
       if (body.allergies !== undefined) update.allergies = String(body.allergies || '').trim() || null;
       if (body.age !== undefined) {
-        update.age = body.age === '' || body.age === null ? null : Math.max(0, Math.min(130, Math.floor(Number(body.age))));
+        const ageCheck = validateAge(body.age);
+        if (!ageCheck.valid) {
+          res.status(400).json({ error: ageCheck.error });
+          return;
+        }
+        update.age = ageCheck.value;
       }
       if (body.assignedDoctorId !== undefined) {
         update.assignedDoctorId = body.assignedDoctorId ? Number(body.assignedDoctorId) : null;
@@ -1012,10 +1523,41 @@ async function startServer() {
         update.dashboardTemplate = body.dashboardTemplate;
       }
 
-      // Allow updating display name and avatar data URL / https URL on users table
       const userUpdate: Partial<typeof users.$inferInsert> = {};
-      if (typeof body.name === 'string' && body.name.trim().length >= 2) {
-        userUpdate.name = body.name.trim().slice(0, 100);
+      if (typeof body.name === 'string') {
+        const trimmedName = body.name.trim();
+        if (trimmedName.length < 2) {
+          res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+          return;
+        }
+        userUpdate.name = trimmedName.slice(0, 100);
+      }
+      if (body.username !== undefined && body.username !== null && String(body.username).trim() !== '') {
+        const uCheck = validateUsername(body.username);
+        if (!uCheck.valid) {
+          res.status(400).json({ error: uCheck.error });
+          return;
+        }
+        if (await isUsernameTaken(uCheck.lower, userId)) {
+          res.status(409).json({ error: 'Username already taken' });
+          return;
+        }
+        userUpdate.username = uCheck.normalized;
+        userUpdate.usernameLower = uCheck.lower;
+      }
+      if (body.phone !== undefined) {
+        const rawPhone = String(body.phone || '').trim();
+        if (!rawPhone) {
+          userUpdate.phone = null;
+        } else {
+          const phCode = typeof body.countryCode === 'string' && body.countryCode.trim() ? body.countryCode.trim() : '+91';
+          const phoneCheck = validateFullPhoneString(rawPhone, phCode);
+          if (!phoneCheck.valid) {
+            res.status(400).json({ error: phoneCheck.error, field: 'phone' });
+            return;
+          }
+          userUpdate.phone = phoneCheck.e164;
+        }
       }
       if (body.avatarUrl === null) {
         userUpdate.avatarUrl = null;
@@ -1036,7 +1578,20 @@ async function startServer() {
         }
       }
       if (Object.keys(userUpdate).length > 0) {
-        await db.update(users).set(userUpdate).where(eq(users.id, userId));
+        await db.transaction(async (tx) => {
+          if (userUpdate.usernameLower) {
+            await tx.execute(sql`SELECT pg_advisory_xact_lock(78123456)`);
+            const dup = await tx
+              .select({ id: users.id })
+              .from(users)
+              .where(and(eq(users.usernameLower, userUpdate.usernameLower), ne(users.id, userId)))
+              .limit(1);
+            if (dup.length > 0) {
+              throw new Error('USERNAME_TAKEN');
+            }
+          }
+          await tx.update(users).set(userUpdate).where(eq(users.id, userId));
+        });
       }
 
       const existingProfile = await db
@@ -1065,23 +1620,176 @@ async function startServer() {
       const fullUser = await fetchFullUser(userId);
       res.json({ user: fullUser });
     } catch (error) {
+      if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
+        res.status(409).json({ error: 'Username already taken' });
+        return;
+      }
       console.error('Profile update failed:', error);
       res.status(500).json({ error: 'Unable to update profile.' });
     }
   });
 
-  // Safe password recovery guidance (does not leak whether an email exists)
+  // Forgot Password: single-use expiring reset token stored hashed in password_reset_tokens
   app.post('/api/auth/forgot-password', async (req, res) => {
-    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
+    try {
+      const emailCheck = validateEmailStrict(req.body?.email);
+      if (!emailCheck.valid) {
+        res.status(400).json({ error: emailCheck.error });
+        return;
+      }
+
+      const [userRow] = await db
+        .select({ id: users.id, name: users.name, email: users.email, status: users.status })
+        .from(users)
+        .where(eq(users.email, emailCheck.normalized))
+        .limit(1);
+
+      const genericMessage =
+        'If an account matches that email, a single-use password reset link has been generated (valid for 30 minutes).';
+
+      if (!userRow || userRow.status === 'SUSPENDED') {
+        res.json({ sent: true, delivery: 'generic', message: genericMessage });
+        return;
+      }
+
+      // Invalidate any previous unused tokens for this user
+      await db
+        .update(passwordResetTokens)
+        .set({ usedAt: new Date() })
+        .where(and(eq(passwordResetTokens.userId, userRow.id), isNull(passwordResetTokens.usedAt)));
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashToken(rawToken);
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+
+      await db.insert(passwordResetTokens).values({
+        userId: userRow.id,
+        tokenHash,
+        expiresAt,
+      });
+
+      const resetUrl = `${getAppBaseUrl(req)}/?resetToken=${encodeURIComponent(rawToken)}`;
+      const emailResult = await sendEmailViaResend(
+        userRow.email,
+        'Reset your MediBridge password',
+        `<p>Hello ${escapeHtml(userRow.name)},</p><p>Click the single-use link below to reset your password. It expires in 30 minutes.</p><p><a href="${resetUrl}">Reset Password</a></p><p>If you did not request this, you can safely ignore this email.</p>`,
+      );
+
+      if (emailResult.ok) {
+        res.json({
+          sent: true,
+          delivery: 'email',
+          message: 'A single-use password reset link has been sent to your email address (valid for 30 minutes).',
+        });
+        return;
+      }
+
+      const fallbackMessage =
+        emailResult.reason === 'not_configured'
+          ? 'Email delivery (RESEND_API_KEY) is not configured in this preview environment. Use the single-use reset link below (expires in 30 minutes).'
+          : 'Email delivery failed (check server logs for Resend error details). Use the single-use reset link below (expires in 30 minutes).';
+
+      res.json({
+        sent: true,
+        delivery: 'preview',
+        resetPreviewUrl: isProduction ? undefined : resetUrl,
+        resetTokenPreview: isProduction ? undefined : rawToken,
+        message: isProduction ? genericMessage : fallbackMessage,
+      });
+    } catch (error) {
+      console.error('Forgot password error:', error);
+      res.status(500).json({ error: 'Unable to initiate password reset right now.' });
     }
-    res.json({
-      sent: true,
-      message:
-        'If an account matches that email, you can regain instant access using the Phone OTP tab or Google Sign-In. For security, email password-reset links are only issued when SMTP email delivery is enabled.',
-    });
+  });
+
+  // Reset Password using single-use expiring token
+  app.post('/api/auth/reset-password', async (req, res) => {
+    try {
+      const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      if (!rawToken || rawToken.length < 16) {
+        res.status(400).json({ error: 'Invalid or missing password reset token.' });
+        return;
+      }
+      const pwCheck = validatePasswordPolicy(newPassword);
+      if (!pwCheck.valid) {
+        res.status(400).json({ error: pwCheck.error });
+        return;
+      }
+
+      const tokenHash = hashToken(rawToken);
+      const outcome = await db.transaction(async (tx) => {
+        const [tokenRow] = await tx
+          .select()
+          .from(passwordResetTokens)
+          .where(eq(passwordResetTokens.tokenHash, tokenHash))
+          .limit(1);
+
+        if (!tokenRow) return { ok: false as const, error: 'Reset link is invalid.' };
+        if (tokenRow.usedAt) return { ok: false as const, error: 'This reset link has already been used. Request a new link.' };
+        if (tokenRow.expiresAt.getTime() < Date.now()) {
+          return { ok: false as const, error: 'This reset link has expired. Request a new link.' };
+        }
+
+        const nextHash = hashSecret(newPassword);
+        await tx
+          .update(passwordResetTokens)
+          .set({ usedAt: new Date() })
+          .where(eq(passwordResetTokens.id, tokenRow.id));
+        await tx
+          .update(users)
+          .set({ passwordHash: nextHash })
+          .where(eq(users.id, tokenRow.userId));
+        return { ok: true as const };
+      });
+
+      if (!outcome.ok) {
+        res.status(400).json({ error: outcome.error });
+        return;
+      }
+
+      res.json({ reset: true, message: 'Password updated successfully. You can now sign in with your new password.' });
+    } catch (error) {
+      console.error('Reset password error:', error);
+      res.status(500).json({ error: 'Unable to reset password right now.' });
+    }
+  });
+
+  // Change Password for authenticated users
+  app.post('/api/auth/change-password', requireAuth, requireRegistered, async (req: AuthRequest, res) => {
+    try {
+      const userId = req.auth!.userId!;
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      const pwCheck = validatePasswordPolicy(newPassword);
+      if (!pwCheck.valid) {
+        res.status(400).json({ error: pwCheck.error });
+        return;
+      }
+
+      const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+      if (!userRow) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      if (userRow.passwordHash) {
+        if (!currentPassword || !verifySecret(currentPassword, userRow.passwordHash)) {
+          res.status(401).json({ error: 'Current password is incorrect.' });
+          return;
+        }
+      }
+
+      await db
+        .update(users)
+        .set({ passwordHash: hashSecret(newPassword) })
+        .where(eq(users.id, userId));
+
+      res.json({ changed: true, message: 'Password changed successfully.' });
+    } catch (error) {
+      console.error('Change password failed:', error);
+      res.status(500).json({ error: 'Unable to change password right now.' });
+    }
   });
 
   // ==================== PATIENT: REMINDERS & DOSE TIMELINE ====================
@@ -1918,6 +2626,27 @@ async function startServer() {
         })
         .returning();
 
+      // Record live order entry for Admin Order Management & Analytics
+      try {
+        const unitPrice = resolvedMed?.price ?? 120;
+        const orderCode = `MB-${Date.now().toString(36).toUpperCase()}-${crypto.randomInt(100, 999)}`;
+        await db.insert(orders).values({
+          orderCode,
+          patientId,
+          medicineId: resolvedMed?.id ?? medicineId,
+          prescriptionId: resolvedMed?.isRxRequired ? prescriptionId : null,
+          medicineName: resolvedMed?.name ?? medicineName,
+          quantity: 1,
+          unitPrice,
+          totalAmount: unitPrice,
+          status: 'Pending',
+          pharmacyPartner,
+          notes: 'Created from patient pharmacy order flow',
+        });
+      } catch (orderErr) {
+        console.warn('Order mirror insert skipped:', orderErr);
+      }
+
       res.status(201).json({ log: inserted });
     } catch (error) {
       console.error('Failed to log order click:', error);
@@ -2212,6 +2941,993 @@ async function startServer() {
     } catch (error) {
       console.error('Failed to delete saved search:', error);
       res.status(500).json({ error: 'Unable to remove saved search.' });
+    }
+  });
+
+  // ==================== ADMIN MODULE (RBAC PROTECTED) ====================
+
+  // Public admin boot status (tells login UI whether first-run setup claim is open)
+  app.get('/api/admin/status', async (_req, res) => {
+    try {
+      await ensureSeeded();
+      const adminCount = await countAdminUsers();
+      const envConfigured = isAdminEnvConfigured();
+      res.json({
+        envConfigured,
+        hasAdminAccount: adminCount > 0,
+        needsSetup: !envConfigured && adminCount === 0,
+      });
+    } catch (error) {
+      console.error('Admin status check failed:', error);
+      res.status(500).json({ error: 'Unable to check admin status.' });
+    }
+  });
+
+  // One-time atomic first-run Admin Setup (only when ADMIN_PASSWORD env var is unset and no ADMIN exists)
+  app.post('/api/admin/setup', async (req, res) => {
+    try {
+      await ensureSeeded();
+      if (isAdminEnvConfigured()) {
+        res.status(403).json({ error: 'Admin password is managed by server environment configuration.' });
+        return;
+      }
+      const existingAdmins = await countAdminUsers();
+      if (existingAdmins > 0) {
+        res.status(409).json({ error: 'An administrator account already exists. Please use Admin Sign In.' });
+        return;
+      }
+
+      const name = typeof req.body?.name === 'string' && req.body.name.trim().length >= 2 ? req.body.name.trim() : 'MediBridge Admin';
+      const emailCheck = validateEmailStrict(req.body?.email);
+      const usernameCheck = validateUsername(req.body?.username || 'admin');
+      const pwCheck = validatePasswordPolicy(req.body?.password);
+
+      if (!emailCheck.valid) {
+        res.status(400).json({ error: emailCheck.error });
+        return;
+      }
+      if (!usernameCheck.valid) {
+        res.status(400).json({ error: usernameCheck.error });
+        return;
+      }
+      if (!pwCheck.valid) {
+        res.status(400).json({ error: pwCheck.error });
+        return;
+      }
+
+      const created = await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(99887766)`);
+        const [adminCountRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(users)
+          .where(eq(users.role, 'ADMIN'));
+        if (Number(adminCountRow?.count ?? 0) > 0) {
+          throw new Error('ADMIN_ALREADY_EXISTS');
+        }
+        const [emailTaken] = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.email, emailCheck.normalized))
+          .limit(1);
+        if (emailTaken) {
+          throw new Error('EMAIL_TAKEN');
+        }
+        const [userDup] = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.usernameLower, usernameCheck.lower))
+          .limit(1);
+        if (userDup) {
+          throw new Error('USERNAME_TAKEN');
+        }
+        const [inserted] = await tx
+          .insert(users)
+          .values({
+            uid: `admin_${crypto.randomUUID()}`,
+            email: emailCheck.normalized,
+            username: usernameCheck.normalized,
+            usernameLower: usernameCheck.lower,
+            name,
+            passwordHash: hashSecret(req.body.password),
+            role: 'ADMIN',
+            status: 'ACTIVE',
+            emailVerified: true,
+          })
+          .returning();
+        return inserted;
+      });
+
+      await logAdminAction(
+        { uid: created.uid, userId: created.id, email: created.email, role: 'ADMIN', source: 'session' },
+        'ADMIN_SETUP',
+        'user',
+        created.id,
+        'Initial administrator account created',
+      );
+
+      const token = signSessionToken({
+        userId: created.id,
+        uid: created.uid,
+        email: created.email,
+        role: 'ADMIN',
+      });
+      const fullUser = await fetchFullUser(created.id);
+      res.status(201).json({ token, user: fullUser });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'ADMIN_ALREADY_EXISTS') {
+        res.status(409).json({ error: 'Administrator setup has already been completed.' });
+        return;
+      }
+      if (error instanceof Error && error.message === 'EMAIL_TAKEN') {
+        res.status(409).json({ error: 'That email is already registered to a patient account.' });
+        return;
+      }
+      if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
+        res.status(409).json({ error: 'Username already taken' });
+        return;
+      }
+      console.error('Admin setup failed:', error);
+      res.status(500).json({ error: 'Unable to complete administrator setup.' });
+    }
+  });
+
+  // Server-verified Admin Login (supports ADMIN_PASSWORD env override or DB ADMIN scrypt hash)
+  app.post('/api/admin/login', async (req, res) => {
+    try {
+      await ensureSeeded();
+      const rawIdentifier = String(req.body?.email ?? req.body?.identifier ?? '').trim().toLowerCase();
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!password) {
+        res.status(400).json({ error: 'Administrator password is required.' });
+        return;
+      }
+
+      const envPassword = process.env['ADMIN_PASSWORD']?.trim();
+      const envEmail = process.env['ADMIN_EMAIL']?.trim().toLowerCase() || 'admin@medibridge.local';
+
+      // Path 1: Environment-configured admin password (checked via timing-safe comparison)
+      if (envPassword && timingSafeCompareText(password, envPassword)) {
+        if (rawIdentifier && rawIdentifier !== envEmail && !rawIdentifier.startsWith('admin')) {
+          res.status(403).json({ error: 'Invalid administrator credentials.' });
+          return;
+        }
+        let [adminRow] = await db.select().from(users).where(eq(users.email, envEmail)).limit(1);
+        if (!adminRow) {
+          const [created] = await db
+            .insert(users)
+            .values({
+              uid: `admin_${crypto.randomUUID()}`,
+              email: envEmail,
+              username: 'admin',
+              usernameLower: 'admin',
+              name: 'MediBridge Administrator',
+              role: 'ADMIN',
+              status: 'ACTIVE',
+              emailVerified: true,
+            })
+            .returning();
+          adminRow = created;
+        } else if (adminRow.role !== 'ADMIN') {
+          const [promoted] = await db
+            .update(users)
+            .set({ role: 'ADMIN', status: 'ACTIVE' })
+            .where(eq(users.id, adminRow.id))
+            .returning();
+          adminRow = promoted;
+        }
+        const token = signSessionToken({
+          userId: adminRow.id,
+          uid: adminRow.uid,
+          email: adminRow.email,
+          role: 'ADMIN',
+        });
+        await logAdminAction(
+          { uid: adminRow.uid, userId: adminRow.id, email: adminRow.email, role: 'ADMIN', source: 'session' },
+          'ADMIN_LOGIN',
+          'auth',
+          adminRow.id,
+          'Signed in via server-configured admin password',
+        );
+        const fullUser = await fetchFullUser(adminRow.id);
+        res.json({ token, user: fullUser });
+        return;
+      }
+
+      // Path 2: DB ADMIN account lookup (scrypt verification)
+      const [candidate] = rawIdentifier
+        ? await db
+            .select()
+            .from(users)
+            .where(
+              or(eq(users.email, rawIdentifier), eq(users.usernameLower, rawIdentifier)),
+            )
+            .limit(1)
+        : await db.select().from(users).where(eq(users.role, 'ADMIN')).limit(1);
+
+      if (!candidate) {
+        res.status(401).json({ error: 'Invalid administrator credentials.' });
+        return;
+      }
+      if (candidate.role !== 'ADMIN') {
+        res.status(403).json({ error: 'Access denied. Administrator role is required.' });
+        return;
+      }
+      if (candidate.status === 'SUSPENDED') {
+        res.status(403).json({ error: 'This administrator account is suspended.' });
+        return;
+      }
+      if (!candidate.passwordHash || !verifySecret(password, candidate.passwordHash)) {
+        res.status(401).json({ error: 'Invalid administrator password.' });
+        return;
+      }
+
+      const token = signSessionToken({
+        userId: candidate.id,
+        uid: candidate.uid,
+        email: candidate.email,
+        role: 'ADMIN',
+      });
+      await logAdminAction(
+        { uid: candidate.uid, userId: candidate.id, email: candidate.email, role: 'ADMIN', source: 'session' },
+        'ADMIN_LOGIN',
+        'auth',
+        candidate.id,
+        'Signed in via password verification',
+      );
+      const fullUser = await fetchFullUser(candidate.id);
+      res.json({ token, user: fullUser });
+    } catch (error) {
+      console.error('Admin login failed:', error);
+      res.status(500).json({ error: 'Unable to sign in as administrator.' });
+    }
+  });
+
+  const adminGuard = [requireAuth, requireRegistered, requireRole('ADMIN')];
+
+  // Admin Overview KPIs, Live Charts, Notifications
+  app.get('/api/admin/overview', ...adminGuard, async (_req: AuthRequest, res) => {
+    try {
+      await ensureSeeded();
+      const [allMeds, allOrders, allUsers, allRx] = await Promise.all([
+        withDbRetry(() => db.select().from(medicines)),
+        withDbRetry(() => db.select().from(orders).orderBy(desc(orders.createdAt))),
+        withDbRetry(() =>
+          db
+            .select({ id: users.id, name: users.name, email: users.email, role: users.role, status: users.status, createdAt: users.createdAt })
+            .from(users)
+            .where(eq(users.role, 'PATIENT')),
+        ),
+        withDbRetry(() =>
+          db
+            .select({
+              id: prescriptions.id,
+              status: prescriptions.status,
+              medicineNameSnapshot: prescriptions.medicineNameSnapshot,
+              fileName: prescriptions.fileName,
+              createdAt: prescriptions.createdAt,
+            })
+            .from(prescriptions)
+            .orderBy(desc(prescriptions.createdAt)),
+        ),
+      ]);
+
+      const nowMs = Date.now();
+      const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+      const lowStockMedicines = allMeds.filter((m) => m.stockQuantity <= m.lowStockThreshold);
+      const expiringMedicines = allMeds.filter((m) => {
+        if (!m.expiryDate) return false;
+        const expMs = new Date(`${m.expiryDate}T00:00:00`).getTime();
+        return Number.isFinite(expMs) && expMs <= nowMs + thirtyDaysMs;
+      });
+      const pendingPrescriptions = allRx.filter((r) => r.status === 'PENDING');
+      const totalSales = allOrders
+        .filter((o) => o.status !== 'Cancelled')
+        .reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
+
+      // Daily sales (last 7 days)
+      const dailyMap = new Map<string, { label: string; sales: number; orders: number }>();
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date(Date.now() - i * 24 * 60 * 60 * 1000);
+        const key = formatLocalDateISO(d);
+        dailyMap.set(key, {
+          label: d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric' }),
+          sales: 0,
+          orders: 0,
+        });
+      }
+      // Weekly sales (last 4 weeks)
+      const weeklyBuckets = [3, 2, 1, 0].map((w) => ({
+        label: w === 0 ? 'This Week' : `${w}w ago`,
+        minMs: nowMs - (w + 1) * 7 * 86400000,
+        maxMs: nowMs - w * 7 * 86400000,
+        sales: 0,
+        orders: 0,
+      }));
+      // Monthly sales (last 6 months)
+      const monthlyMap = new Map<string, { label: string; sales: number; orders: number }>();
+      for (let i = 5; i >= 0; i--) {
+        const d = new Date();
+        d.setDate(1);
+        d.setMonth(d.getMonth() - i);
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        monthlyMap.set(key, {
+          label: d.toLocaleDateString('en-IN', { month: 'short' }),
+          sales: 0,
+          orders: 0,
+        });
+      }
+
+      const medRankMap = new Map<string, { medicineName: string; orders: number; quantity: number; revenue: number }>();
+
+      for (const ord of allOrders) {
+        if (ord.status === 'Cancelled') continue;
+        const created = new Date(ord.createdAt);
+        const createdMs = created.getTime();
+        const dayKey = formatLocalDateISO(created);
+        const dEntry = dailyMap.get(dayKey);
+        if (dEntry) {
+          dEntry.sales += Number(ord.totalAmount || 0);
+          dEntry.orders += 1;
+        }
+        const wEntry = weeklyBuckets.find((b) => createdMs >= b.minMs && createdMs <= b.maxMs);
+        if (wEntry) {
+          wEntry.sales += Number(ord.totalAmount || 0);
+          wEntry.orders += 1;
+        }
+        const monthKey = `${created.getFullYear()}-${String(created.getMonth() + 1).padStart(2, '0')}`;
+        const mEntry = monthlyMap.get(monthKey);
+        if (mEntry) {
+          mEntry.sales += Number(ord.totalAmount || 0);
+          mEntry.orders += 1;
+        }
+
+        const prevMed = medRankMap.get(ord.medicineName) ?? {
+          medicineName: ord.medicineName,
+          orders: 0,
+          quantity: 0,
+          revenue: 0,
+        };
+        prevMed.orders += 1;
+        prevMed.quantity += Number(ord.quantity || 1);
+        prevMed.revenue += Number(ord.totalAmount || 0);
+        medRankMap.set(ord.medicineName, prevMed);
+      }
+
+      const categoryMap = new Map<string, number>();
+      for (const med of allMeds) {
+        categoryMap.set(med.category, (categoryMap.get(med.category) ?? 0) + 1);
+      }
+      const stockByCategory = Array.from(categoryMap.entries())
+        .map(([category, count]) => ({ category, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 6);
+
+      const notifications = [
+        ...allOrders
+          .filter((o) => o.status === 'Pending')
+          .slice(0, 5)
+          .map((o) => ({
+            id: `order-${o.id}`,
+            type: 'ORDER' as const,
+            title: `New order ${o.orderCode}`,
+            detail: `${o.medicineName} · ₹${o.totalAmount}`,
+            createdAt: o.createdAt,
+            severity: 'info' as const,
+          })),
+        ...pendingPrescriptions.slice(0, 5).map((r) => ({
+          id: `rx-${r.id}`,
+          type: 'PRESCRIPTION' as const,
+          title: 'Pending prescription review',
+          detail: r.medicineNameSnapshot || r.fileName,
+          createdAt: r.createdAt,
+          severity: 'warning' as const,
+        })),
+        ...lowStockMedicines.slice(0, 5).map((m) => ({
+          id: `low-${m.id}`,
+          type: 'LOW_STOCK' as const,
+          title: `Low stock: ${m.name}`,
+          detail: `${m.stockQuantity} units remaining (threshold ${m.lowStockThreshold})`,
+          createdAt: m.createdAt,
+          severity: 'danger' as const,
+        })),
+        ...expiringMedicines.slice(0, 5).map((m) => ({
+          id: `exp-${m.id}`,
+          type: 'EXPIRY' as const,
+          title: `Expiry alert: ${m.name}`,
+          detail: `Expiry date: ${m.expiryDate}`,
+          createdAt: m.createdAt,
+          severity: 'warning' as const,
+        })),
+      ];
+
+      res.json({
+        kpis: {
+          totalMedicines: allMeds.length,
+          totalOrders: allOrders.length,
+          registeredCustomers: allUsers.length,
+          pendingPrescriptions: pendingPrescriptions.length,
+          lowStockMedicines: lowStockMedicines.length,
+          expiringMedicines: expiringMedicines.length,
+          totalSales,
+        },
+        charts: {
+          dailySales: Array.from(dailyMap.values()),
+          weeklySales: weeklyBuckets.map(({ label, sales, orders }) => ({ label, sales, orders })),
+          monthlySales: Array.from(monthlyMap.values()),
+          stockByCategory,
+        },
+        topMedicines: Array.from(medRankMap.values()).sort((a, b) => b.revenue - a.revenue).slice(0, 8),
+        lowStockPreview: lowStockMedicines.slice(0, 8),
+        expiringPreview: expiringMedicines.slice(0, 8),
+        notifications,
+      });
+    } catch (error) {
+      console.error('Admin overview failed:', error);
+      res.status(500).json({ error: 'Unable to load admin overview.' });
+    }
+  });
+
+  // Admin Medicine CRUD
+  app.get('/api/admin/medicines', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      await ensureSeeded();
+      const q = typeof req.query['q'] === 'string' ? req.query['q'].trim().toLowerCase() : '';
+      const category = typeof req.query['category'] === 'string' ? req.query['category'].trim() : '';
+      const sort = typeof req.query['sort'] === 'string' ? req.query['sort'] : 'name_asc';
+
+      let rows = await withDbRetry(() => db.select().from(medicines));
+      if (q) {
+        rows = rows.filter(
+          (m) =>
+            m.name.toLowerCase().includes(q) ||
+            m.genericName.toLowerCase().includes(q) ||
+            m.activeIngredient.toLowerCase().includes(q) ||
+            m.manufacturer.toLowerCase().includes(q) ||
+            m.category.toLowerCase().includes(q),
+        );
+      }
+      if (category && category !== 'ALL') {
+        rows = rows.filter((m) => m.category === category);
+      }
+      rows.sort((a, b) => {
+        if (sort === 'price_desc') return b.price - a.price;
+        if (sort === 'price_asc') return a.price - b.price;
+        if (sort === 'stock_asc') return a.stockQuantity - b.stockQuantity;
+        if (sort === 'expiry_asc') return (a.expiryDate || '9999-99-99').localeCompare(b.expiryDate || '9999-99-99');
+        return a.name.localeCompare(b.name);
+      });
+      res.json({ medicines: rows });
+    } catch (error) {
+      console.error('Admin medicines list failed:', error);
+      res.status(500).json({ error: 'Unable to load medicines.' });
+    }
+  });
+
+  app.post('/api/admin/medicines', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const b = req.body ?? {};
+      const name = typeof b.name === 'string' ? b.name.trim() : '';
+      const category = typeof b.category === 'string' ? b.category.trim() : 'General';
+      const dosageForm = typeof b.dosageForm === 'string' ? b.dosageForm.trim() : 'Tablet';
+      const strength = typeof b.strength === 'string' ? b.strength.trim() : '500mg';
+      const manufacturer = typeof b.manufacturer === 'string' ? b.manufacturer.trim() : 'MediBridge Pharma';
+      const usedFor = typeof b.usedFor === 'string' ? b.usedFor.trim() : '';
+      const genericName = typeof b.genericName === 'string' && b.genericName.trim() ? b.genericName.trim() : name;
+      const activeIngredient =
+        typeof b.activeIngredient === 'string' && b.activeIngredient.trim() ? b.activeIngredient.trim() : genericName;
+      const price = Math.max(1, Math.min(100000, Math.round(Number(b.price) || 120)));
+      const stockQuantity = Math.max(0, Math.min(100000, Math.floor(Number(b.stockQuantity) || 0)));
+      const lowStockThreshold = Math.max(0, Math.min(10000, Math.floor(Number(b.lowStockThreshold) || 10)));
+      const expiryDate = isValidDateISO(b.expiryDate) ? b.expiryDate : null;
+      const isRxRequired = Boolean(b.isRxRequired);
+      const symptoms = Array.isArray(b.symptoms)
+        ? b.symptoms.map((s: unknown) => String(s).trim()).filter(Boolean)
+        : typeof b.symptoms === 'string'
+          ? b.symptoms.split(',').map((s: string) => s.trim()).filter(Boolean)
+          : [category.toLowerCase()];
+
+      if (!name || !usedFor) {
+        res.status(400).json({ error: 'Medicine name and description are required.' });
+        return;
+      }
+
+      const limits = getDefaultDosageLimitForMedicine(name, strength, dosageForm);
+      const imageUrl = sanitizeMedicineImageInput(b.imageUrl, dosageForm);
+
+      const [inserted] = await db
+        .insert(medicines)
+        .values({
+          name,
+          genericName,
+          activeIngredient,
+          strength,
+          dosageForm,
+          category,
+          isRxRequired,
+          symptoms: symptoms.length > 0 ? symptoms : ['general care'],
+          usedFor,
+          manufacturer,
+          imageUrl,
+          typicalUnitCount: Math.max(1, Math.floor(Number(b.typicalUnitCount) || 10)),
+          maxDailyDosage: typeof b.maxDailyDosage === 'string' && b.maxDailyDosage.trim() ? b.maxDailyDosage.trim() : limits.maxDailyDosage,
+          maxDailyDoses: Number(b.maxDailyDoses) > 0 ? Math.floor(Number(b.maxDailyDoses)) : limits.maxDailyDoses,
+          notes: typeof b.notes === 'string' && b.notes.trim() ? b.notes.trim() : null,
+          price,
+          stockQuantity,
+          lowStockThreshold,
+          expiryDate,
+        })
+        .returning();
+
+      await logAdminAction(req.auth, 'MEDICINE_CREATED', 'medicine', inserted.id, `Added ${inserted.name}`);
+      res.status(201).json({ medicine: inserted });
+    } catch (error) {
+      console.error('Admin add medicine failed:', error);
+      res.status(500).json({ error: 'Unable to create medicine.' });
+    }
+  });
+
+  app.patch('/api/admin/medicines/:id', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params['id']);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid medicine ID.' });
+        return;
+      }
+      const [existing] = await db.select().from(medicines).where(eq(medicines.id, id)).limit(1);
+      if (!existing) {
+        res.status(404).json({ error: 'Medicine not found.' });
+        return;
+      }
+      const b = req.body ?? {};
+      const updates: Partial<typeof medicines.$inferInsert> = {};
+      if (typeof b.name === 'string' && b.name.trim()) updates.name = b.name.trim();
+      if (typeof b.genericName === 'string' && b.genericName.trim()) updates.genericName = b.genericName.trim();
+      if (typeof b.activeIngredient === 'string' && b.activeIngredient.trim()) updates.activeIngredient = b.activeIngredient.trim();
+      if (typeof b.strength === 'string' && b.strength.trim()) updates.strength = b.strength.trim();
+      if (typeof b.dosageForm === 'string' && b.dosageForm.trim()) updates.dosageForm = b.dosageForm.trim();
+      if (typeof b.category === 'string' && b.category.trim()) updates.category = b.category.trim();
+      if (typeof b.usedFor === 'string' && b.usedFor.trim()) updates.usedFor = b.usedFor.trim();
+      if (typeof b.manufacturer === 'string' && b.manufacturer.trim()) updates.manufacturer = b.manufacturer.trim();
+      if (typeof b.notes === 'string') updates.notes = b.notes.trim() || null;
+      if (b.isRxRequired !== undefined) updates.isRxRequired = Boolean(b.isRxRequired);
+      if (b.price !== undefined) updates.price = Math.max(1, Math.min(100000, Math.round(Number(b.price) || 1)));
+      if (b.stockQuantity !== undefined) updates.stockQuantity = Math.max(0, Math.min(100000, Math.floor(Number(b.stockQuantity) || 0)));
+      if (b.lowStockThreshold !== undefined) updates.lowStockThreshold = Math.max(0, Math.min(10000, Math.floor(Number(b.lowStockThreshold) || 0)));
+      if (b.expiryDate === null || b.expiryDate === '') updates.expiryDate = null;
+      else if (isValidDateISO(b.expiryDate)) updates.expiryDate = b.expiryDate;
+      if (b.imageUrl !== undefined) updates.imageUrl = sanitizeMedicineImageInput(b.imageUrl, updates.dosageForm ?? existing.dosageForm);
+
+      const [updated] = await db.update(medicines).set(updates).where(eq(medicines.id, id)).returning();
+      await logAdminAction(req.auth, 'MEDICINE_UPDATED', 'medicine', id, `Updated ${updated.name}`);
+      res.json({ medicine: updated });
+    } catch (error) {
+      console.error('Admin update medicine failed:', error);
+      res.status(500).json({ error: 'Unable to update medicine.' });
+    }
+  });
+
+  app.delete('/api/admin/medicines/:id', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params['id']);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid medicine ID.' });
+        return;
+      }
+      const [deleted] = await db.delete(medicines).where(eq(medicines.id, id)).returning();
+      if (!deleted) {
+        res.status(404).json({ error: 'Medicine not found.' });
+        return;
+      }
+      await logAdminAction(req.auth, 'MEDICINE_DELETED', 'medicine', id, `Deleted ${deleted.name}`);
+      res.json({ deleted: true, id });
+    } catch (error) {
+      console.error('Admin delete medicine failed:', error);
+      res.status(500).json({ error: 'Unable to delete medicine.' });
+    }
+  });
+
+  // Admin Inventory
+  app.get('/api/admin/inventory', ...adminGuard, async (_req: AuthRequest, res) => {
+    try {
+      await ensureSeeded();
+      const rows = await withDbRetry(() => db.select().from(medicines).orderBy(medicines.stockQuantity));
+      const nowMs = Date.now();
+      const items = rows.map((m) => {
+        const expMs = m.expiryDate ? new Date(`${m.expiryDate}T00:00:00`).getTime() : null;
+        const daysToExpiry = expMs && Number.isFinite(expMs) ? Math.ceil((expMs - nowMs) / 86400000) : null;
+        const status =
+          m.stockQuantity === 0
+            ? 'OUT_OF_STOCK'
+            : daysToExpiry !== null && daysToExpiry < 0
+              ? 'EXPIRED'
+              : daysToExpiry !== null && daysToExpiry <= 30
+                ? 'EXPIRING_SOON'
+                : m.stockQuantity <= m.lowStockThreshold
+                  ? 'LOW_STOCK'
+                  : 'IN_STOCK';
+        return { ...m, daysToExpiry, inventoryStatus: status };
+      });
+      res.json({ items });
+    } catch (error) {
+      console.error('Admin inventory failed:', error);
+      res.status(500).json({ error: 'Unable to load inventory.' });
+    }
+  });
+
+  app.patch('/api/admin/inventory/:id', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params['id']);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid medicine ID.' });
+        return;
+      }
+      const updates: Partial<typeof medicines.$inferInsert> = {};
+      if (req.body?.stockQuantity !== undefined) {
+        updates.stockQuantity = Math.max(0, Math.min(100000, Math.floor(Number(req.body.stockQuantity) || 0)));
+      }
+      if (req.body?.lowStockThreshold !== undefined) {
+        updates.lowStockThreshold = Math.max(0, Math.min(10000, Math.floor(Number(req.body.lowStockThreshold) || 0)));
+      }
+      if (isValidDateISO(req.body?.expiryDate)) {
+        updates.expiryDate = req.body.expiryDate;
+      }
+      const [updated] = await db.update(medicines).set(updates).where(eq(medicines.id, id)).returning();
+      if (!updated) {
+        res.status(404).json({ error: 'Medicine not found.' });
+        return;
+      }
+      await logAdminAction(
+        req.auth,
+        'INVENTORY_UPDATED',
+        'medicine',
+        id,
+        `${updated.name}: stock=${updated.stockQuantity}, expiry=${updated.expiryDate ?? 'n/a'}`,
+      );
+      res.json({ item: updated });
+    } catch (error) {
+      console.error('Admin inventory update failed:', error);
+      res.status(500).json({ error: 'Unable to update inventory item.' });
+    }
+  });
+
+  // Admin Orders
+  app.get('/api/admin/orders', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const status = typeof req.query['status'] === 'string' ? req.query['status'] : 'ALL';
+      const q = typeof req.query['q'] === 'string' ? req.query['q'].trim().toLowerCase() : '';
+      const rows = await db
+        .select({
+          id: orders.id,
+          orderCode: orders.orderCode,
+          patientId: orders.patientId,
+          customerName: users.name,
+          customerEmail: users.email,
+          customerPhone: users.phone,
+          medicineId: orders.medicineId,
+          prescriptionId: orders.prescriptionId,
+          medicineName: orders.medicineName,
+          quantity: orders.quantity,
+          unitPrice: orders.unitPrice,
+          totalAmount: orders.totalAmount,
+          status: orders.status,
+          pharmacyPartner: orders.pharmacyPartner,
+          notes: orders.notes,
+          createdAt: orders.createdAt,
+          updatedAt: orders.updatedAt,
+        })
+        .from(orders)
+        .innerJoin(users, eq(orders.patientId, users.id))
+        .orderBy(desc(orders.createdAt));
+
+      let filtered = rows;
+      if (status && status !== 'ALL') filtered = filtered.filter((r) => r.status === status);
+      if (q) {
+        filtered = filtered.filter(
+          (r) =>
+            r.orderCode.toLowerCase().includes(q) ||
+            r.customerName.toLowerCase().includes(q) ||
+            r.customerEmail.toLowerCase().includes(q) ||
+            r.medicineName.toLowerCase().includes(q),
+        );
+      }
+      res.json({ orders: filtered });
+    } catch (error) {
+      console.error('Admin orders failed:', error);
+      res.status(500).json({ error: 'Unable to load orders.' });
+    }
+  });
+
+  app.patch('/api/admin/orders/:id', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params['id']);
+      const nextStatus = String(req.body?.status ?? '');
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid order ID.' });
+        return;
+      }
+      if (!VALID_ORDER_STATUSES.includes(nextStatus as (typeof VALID_ORDER_STATUSES)[number])) {
+        res.status(400).json({ error: 'Invalid order status.' });
+        return;
+      }
+      const [updated] = await db
+        .update(orders)
+        .set({
+          status: nextStatus,
+          notes: typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 300) : undefined,
+          updatedAt: new Date(),
+        })
+        .where(eq(orders.id, id))
+        .returning();
+      if (!updated) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      await logAdminAction(req.auth, 'ORDER_STATUS_UPDATED', 'order', updated.orderCode, `Status -> ${nextStatus}`);
+      res.json({ order: updated });
+    } catch (error) {
+      console.error('Admin order status update failed:', error);
+      res.status(500).json({ error: 'Unable to update order status.' });
+    }
+  });
+
+  // Admin Prescriptions (pharmacist review & audit history)
+  app.get('/api/admin/prescriptions', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const status = typeof req.query['status'] === 'string' ? req.query['status'] : 'ALL';
+      const rows = await db
+        .select({
+          id: prescriptions.id,
+          patientId: prescriptions.patientId,
+          customerName: users.name,
+          customerEmail: users.email,
+          customerPhone: users.phone,
+          medicineId: prescriptions.medicineId,
+          medicineNameSnapshot: prescriptions.medicineNameSnapshot,
+          fileName: prescriptions.fileName,
+          fileMimeType: prescriptions.fileMimeType,
+          fileSize: prescriptions.fileSize,
+          fileDataUrl: prescriptions.fileDataUrl,
+          status: prescriptions.status,
+          doctorNotes: prescriptions.doctorNotes,
+          issuedSummary: prescriptions.issuedSummary,
+          reviewedAt: prescriptions.reviewedAt,
+          createdAt: prescriptions.createdAt,
+        })
+        .from(prescriptions)
+        .innerJoin(users, eq(prescriptions.patientId, users.id))
+        .orderBy(desc(prescriptions.createdAt));
+
+      const filtered = status && status !== 'ALL' ? rows.filter((r) => r.status === status) : rows;
+      res.json({ prescriptions: filtered });
+    } catch (error) {
+      console.error('Admin prescriptions failed:', error);
+      res.status(500).json({ error: 'Unable to load prescriptions.' });
+    }
+  });
+
+  app.patch('/api/admin/prescriptions/:id', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params['id']);
+      const nextStatus = String(req.body?.status ?? '');
+      const notes = typeof req.body?.doctorNotes === 'string' ? req.body.doctorNotes.trim().slice(0, 500) : '';
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid prescription ID.' });
+        return;
+      }
+      if (!['APPROVED', 'REJECTED', 'PENDING'].includes(nextStatus)) {
+        res.status(400).json({ error: 'Status must be APPROVED, REJECTED, or PENDING.' });
+        return;
+      }
+      const [updated] = await db
+        .update(prescriptions)
+        .set({
+          status: nextStatus,
+          doctorNotes: notes || (nextStatus === 'APPROVED' ? 'Approved by MediBridge Pharmacist Admin' : 'Rejected by MediBridge Pharmacist Admin'),
+          issuedSummary: nextStatus === 'APPROVED' ? 'Verified by Pharmacist Admin' : nextStatus === 'REJECTED' ? 'Rejected by Pharmacist Admin' : 'Awaiting review',
+          reviewedAt: new Date(),
+        })
+        .where(eq(prescriptions.id, id))
+        .returning();
+      if (!updated) {
+        res.status(404).json({ error: 'Prescription not found.' });
+        return;
+      }
+      await logAdminAction(
+        req.auth,
+        `RX_${nextStatus}`,
+        'prescription',
+        id,
+        notes || `${updated.medicineNameSnapshot || updated.fileName} -> ${nextStatus}`,
+      );
+      res.json({ prescription: updated });
+    } catch (error) {
+      console.error('Admin prescription review failed:', error);
+      res.status(500).json({ error: 'Unable to update prescription status.' });
+    }
+  });
+
+  // Admin Customers
+  app.get('/api/admin/customers', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const q = typeof req.query['q'] === 'string' ? req.query['q'].trim().toLowerCase() : '';
+      const [userRows, orderRows, rxRows] = await Promise.all([
+        db
+          .select({
+            id: users.id,
+            name: users.name,
+            email: users.email,
+            username: users.username,
+            phone: users.phone,
+            status: users.status,
+            emailVerified: users.emailVerified,
+            createdAt: users.createdAt,
+            age: patientProfiles.age,
+            bloodGroup: patientProfiles.bloodGroup,
+          })
+          .from(users)
+          .leftJoin(patientProfiles, eq(users.id, patientProfiles.userId))
+          .where(eq(users.role, 'PATIENT'))
+          .orderBy(desc(users.createdAt)),
+        db.select().from(orders).orderBy(desc(orders.createdAt)),
+        db.select({ id: prescriptions.id, patientId: prescriptions.patientId, status: prescriptions.status }).from(prescriptions),
+      ]);
+
+      let customers = userRows.map((u) => {
+        const uOrders = orderRows.filter((o) => o.patientId === u.id);
+        const uRx = rxRows.filter((r) => r.patientId === u.id);
+        return {
+          ...u,
+          totalOrders: uOrders.length,
+          totalSpent: uOrders.filter((o) => o.status !== 'Cancelled').reduce((s, o) => s + o.totalAmount, 0),
+          prescriptionCount: uRx.length,
+          orderHistory: uOrders.slice(0, 10),
+        };
+      });
+      if (q) {
+        customers = customers.filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) ||
+            c.email.toLowerCase().includes(q) ||
+            (c.username || '').toLowerCase().includes(q) ||
+            (c.phone || '').toLowerCase().includes(q),
+        );
+      }
+      res.json({ customers });
+    } catch (error) {
+      console.error('Admin customers failed:', error);
+      res.status(500).json({ error: 'Unable to load customers.' });
+    }
+  });
+
+  app.patch('/api/admin/customers/:id', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params['id']);
+      const status = String(req.body?.status ?? '');
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid customer ID.' });
+        return;
+      }
+      if (!['ACTIVE', 'SUSPENDED'].includes(status)) {
+        res.status(400).json({ error: 'Status must be ACTIVE or SUSPENDED.' });
+        return;
+      }
+      const [updated] = await db
+        .update(users)
+        .set({ status })
+        .where(and(eq(users.id, id), eq(users.role, 'PATIENT')))
+        .returning({ id: users.id, name: users.name, email: users.email, status: users.status });
+      if (!updated) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      await logAdminAction(req.auth, `CUSTOMER_${status}`, 'user', id, `${updated.email} -> ${status}`);
+      res.json({ customer: updated });
+    } catch (error) {
+      console.error('Admin customer update failed:', error);
+      res.status(500).json({ error: 'Unable to update customer status.' });
+    }
+  });
+
+  // Admin Audit Logs
+  app.get('/api/admin/audit-logs', ...adminGuard, async (_req: AuthRequest, res) => {
+    try {
+      const logs = await db
+        .select()
+        .from(adminAuditLogs)
+        .orderBy(desc(adminAuditLogs.createdAt))
+        .limit(100);
+      res.json({ logs });
+    } catch (error) {
+      console.error('Admin audit logs failed:', error);
+      res.status(500).json({ error: 'Unable to load audit logs.' });
+    }
+  });
+
+  // Admin Report Exports (CSV with formula-injection protection or structured JSON)
+  app.get('/api/admin/reports/export', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const type = String(req.query['type'] || 'inventory');
+      const format = String(req.query['format'] || 'csv');
+
+      if (type === 'orders') {
+        const rows = await db
+          .select({
+            orderCode: orders.orderCode,
+            customerName: users.name,
+            customerEmail: users.email,
+            medicineName: orders.medicineName,
+            quantity: orders.quantity,
+            unitPrice: orders.unitPrice,
+            totalAmount: orders.totalAmount,
+            status: orders.status,
+            pharmacyPartner: orders.pharmacyPartner,
+            createdAt: orders.createdAt,
+          })
+          .from(orders)
+          .innerJoin(users, eq(orders.patientId, users.id))
+          .orderBy(desc(orders.createdAt));
+
+        if (format === 'json') {
+          res.json({ type, generatedAt: new Date().toISOString(), rows });
+          return;
+        }
+        const lines = [
+          csvRow(['Order ID', 'Customer', 'Email', 'Medicine', 'Quantity', 'Unit Price (INR)', 'Total (INR)', 'Status', 'Partner', 'Date']),
+          ...rows.map((r) =>
+            csvRow([r.orderCode, r.customerName, r.customerEmail, r.medicineName, r.quantity, r.unitPrice, r.totalAmount, r.status, r.pharmacyPartner, new Date(r.createdAt).toISOString()]),
+          ),
+        ];
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="medibridge-orders-${formatLocalDateISO()}.csv"`);
+        res.send(lines.join('\n'));
+        return;
+      }
+
+      if (type === 'sales') {
+        const rows = await db.select().from(orders).where(ne(orders.status, 'Cancelled')).orderBy(desc(orders.createdAt));
+        const byMed = new Map<string, { medicine: string; orders: number; qty: number; revenue: number }>();
+        for (const r of rows) {
+          const prev = byMed.get(r.medicineName) ?? { medicine: r.medicineName, orders: 0, qty: 0, revenue: 0 };
+          prev.orders += 1;
+          prev.qty += r.quantity;
+          prev.revenue += r.totalAmount;
+          byMed.set(r.medicineName, prev);
+        }
+        const summary = Array.from(byMed.values()).sort((a, b) => b.revenue - a.revenue);
+        if (format === 'json') {
+          res.json({ type, generatedAt: new Date().toISOString(), rows: summary });
+          return;
+        }
+        const lines = [
+          csvRow(['Medicine', 'Orders', 'Quantity Sold', 'Total Revenue (INR)']),
+          ...summary.map((s) => csvRow([s.medicine, s.orders, s.qty, s.revenue])),
+        ];
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="medibridge-sales-${formatLocalDateISO()}.csv"`);
+        res.send(lines.join('\n'));
+        return;
+      }
+
+      // Default: inventory
+      const meds = await db.select().from(medicines).orderBy(medicines.name);
+      if (format === 'json') {
+        res.json({ type: 'inventory', generatedAt: new Date().toISOString(), rows: meds });
+        return;
+      }
+      const lines = [
+        csvRow(['ID', 'Name', 'Category', 'Dosage Form', 'Strength', 'Manufacturer', 'Price (INR)', 'Stock', 'Low Stock Threshold', 'Expiry Date', 'Rx Required']),
+        ...meds.map((m) =>
+          csvRow([m.id, m.name, m.category, m.dosageForm, m.strength, m.manufacturer, m.price, m.stockQuantity, m.lowStockThreshold, m.expiryDate ?? '', m.isRxRequired ? 'Yes' : 'No']),
+        ),
+      ];
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="medibridge-inventory-${formatLocalDateISO()}.csv"`);
+      res.send(lines.join('\n'));
+    } catch (error) {
+      console.error('Admin export failed:', error);
+      res.status(500).json({ error: 'Unable to export report.' });
     }
   });
 
