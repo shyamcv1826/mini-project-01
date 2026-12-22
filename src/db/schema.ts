@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { sql, relations } from 'drizzle-orm';
 import {
   boolean,
   integer,
@@ -6,6 +6,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -24,7 +25,9 @@ export const users = pgTable('users', {
   emailVerificationExpiresAt: timestamp('email_verification_expires_at'),
   avatarUrl: text('avatar_url'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => ({
+  emailLowerIdx: uniqueIndex('users_email_lower_idx').on(sql`lower(${table.email})`),
+}));
 
 export const patientProfiles = pgTable('patient_profiles', {
   id: serial('id').primaryKey(),
@@ -75,8 +78,8 @@ export const medicines = pgTable('medicines', {
   maxDailyDoses: integer('max_daily_doses'),
   notes: text('notes'),
   price: integer('price').notNull().default(120),
-  stockQuantity: integer('stock_quantity').notNull().default(50),
-  lowStockThreshold: integer('low_stock_threshold').notNull().default(10),
+  stockQuantity: integer('stock_quantity'),
+  lowStockThreshold: integer('low_stock_threshold'),
   expiryDate: text('expiry_date'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -97,6 +100,8 @@ export const prescriptions = pgTable('prescriptions', {
   fileMimeType: text('file_mime_type').notNull(),
   fileSize: integer('file_size').notNull(),
   fileDataUrl: text('file_data_url').notNull(),
+  fileUrl: text('file_url'),
+  ocrText: text('ocr_text'),
   status: text('status').notNull().default('PENDING'), // 'PENDING' | 'APPROVED' | 'REJECTED'
   doctorNotes: text('doctor_notes'),
   issuedSummary: text('issued_summary'),
@@ -232,6 +237,15 @@ export const passwordResetTokens = pgTable('password_reset_tokens', {
   tokenHash: text('token_hash').notNull().unique(),
   expiresAt: timestamp('expires_at').notNull(),
   usedAt: timestamp('used_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const passwordHistory = pgTable('password_history', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  passwordHash: text('password_hash').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

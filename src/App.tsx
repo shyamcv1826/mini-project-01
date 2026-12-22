@@ -25,15 +25,18 @@ export default function App() {
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [verificationNotice, setVerificationNotice] = useState<{ ok: boolean; message: string } | null>(null);
 
-  // Handle single-use ?resetToken=... and ?verifyEmailToken=... URL links
+  // Handle single-use ?resetToken=..., /reset-password?token=..., and ?verifyEmailToken=... URL links
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const rt = params.get('resetToken');
+    const isResetPath = window.location.pathname === '/reset-password';
+    const rt = params.get('resetToken') || (isResetPath ? params.get('token') : null);
     const vt = params.get('verifyEmailToken');
     if (rt) {
       setResetToken(rt);
       params.delete('resetToken');
-      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      if (isResetPath) params.delete('token');
+      const basePath = isResetPath ? '/' : window.location.pathname;
+      const nextUrl = `${basePath}${params.toString() ? `?${params.toString()}` : ''}`;
       window.history.replaceState({}, '', nextUrl);
     }
     if (vt) {

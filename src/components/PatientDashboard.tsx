@@ -569,6 +569,93 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     void loadAll();
   }, [loadAll]);
 
+  // Live Admin -> Patient synchronization via SSE + focus/visibility refresh + light polling fallback
+  useEffect(() => {
+    let active = true;
+    const refreshLiveData = async () => {
+      if (!active) return;
+      try {
+        const [medRes, rxRes, ordRes] = await Promise.all([
+          apiFetch<{ medicines: Medicine[] }>('/api/medicines', {}, { requireAuth: false }),
+          apiFetch<{ prescriptions: Prescription[] }>('/api/prescriptions'),
+          apiFetch<{ logs: OrderRedirectLog[] }>('/api/order-logs'),
+        ]);
+        if (!active) return;
+        setMedicines(medRes.medicines);
+        setAllMedicines(medRes.medicines);
+        setPrescriptions(rxRes.prescriptions);
+        setOrderLogs(ordRes.logs);
+      } catch {
+        // Silent background refresh
+      }
+    };
+
+    const handleFocus = () => {
+      void refreshLiveData();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshLiveData();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    const token = getSessionToken();
+    let es: EventSource | null = null;
+    if (token && typeof EventSource !== 'undefined') {
+      es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+      es.onmessage = (evt) => {
+        try {
+          const parsed = JSON.parse(evt.data) as { type?: string };
+          if (
+            parsed.type === 'medicine_updated' ||
+            parsed.type === 'order_updated' ||
+            parsed.type === 'prescription_updated'
+          ) {
+            void refreshLiveData();
+          }
+        } catch {
+          // Ignore malformed keep-alive
+        }
+      };
+    }
+
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshLiveData();
+      }
+    }, 25_000);
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(pollTimer);
+      es?.close();
+    };
+  }, []);
+
+  // Re-fetch live PostgreSQL views when navigating between Search, Prescriptions, or Orders
+  useEffect(() => {
+    if (tab === 'orders') {
+      apiFetch<{ logs: OrderRedirectLog[] }>('/api/order-logs')
+        .then((res) => setOrderLogs(res.logs))
+        .catch(() => {});
+    } else if (tab === 'prescriptions') {
+      apiFetch<{ prescriptions: Prescription[] }>('/api/prescriptions')
+        .then((res) => setPrescriptions(res.prescriptions))
+        .catch(() => {});
+    } else if (tab === 'search') {
+      apiFetch<{ medicines: Medicine[] }>('/api/medicines', {}, { requireAuth: false })
+        .then((res) => {
+          setMedicines(res.medicines);
+          setAllMedicines(res.medicines);
+        })
+        .catch(() => {});
+    }
+  }, [tab]);
+
   useEffect(() => {
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
@@ -1406,40 +1493,19 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   };
 
   const handleQuickOrderPartnerLog = async (rem: Reminder, partnerName: string, url: string) => {
-    if (rem.isRxRequired) {
-      const verified = findVerifiedPrescriptionFor({
-        medicineId: rem.medicineId,
-        name: rem.medicineName,
-      });
-      if (!verified) {
-        handleReminderOrderClick(rem);
-        return;
-      }
-      try {
-        await apiFetch('/api/order-logs', {
-          method: 'POST',
-          body: JSON.stringify({
-            medicineId: rem.medicineId ?? null,
-            medicineName: rem.medicineName,
-            prescriptionId: verified.id,
-            pharmacyPartner: partnerName,
-            redirectUrl: url,
-          }),
-        });
-        const ord = await apiFetch<{ logs: OrderRedirectLog[] }>('/api/order-logs');
-        setOrderLogs(ord.logs);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Verified prescription required before ordering.');
-      }
-      return;
-    }
-
+    const optionalRx = rem.isRxRequired
+      ? findVerifiedPrescriptionFor({
+          medicineId: rem.medicineId,
+          name: rem.medicineName,
+        })
+      : undefined;
     try {
       await apiFetch('/api/order-logs', {
         method: 'POST',
         body: JSON.stringify({
           medicineId: rem.medicineId ?? null,
           medicineName: rem.medicineName,
+          prescriptionId: optionalRx?.id ?? null,
           pharmacyPartner: partnerName,
           redirectUrl: url,
         }),
@@ -1447,7 +1513,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
       const ord = await apiFetch<{ logs: OrderRedirectLog[] }>('/api/order-logs');
       setOrderLogs(ord.logs);
     } catch {
-      // Non-blocking for OTC
+      // Non-blocking order log
     }
   };
 
@@ -1511,85 +1577,37 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   };
 
   const handleReminderOrderClick = (rem: Reminder) => {
-    if (rem.isRxRequired) {
-      const verified = findVerifiedPrescriptionFor({
-        medicineId: rem.medicineId,
-        name: rem.medicineName,
-      });
-      if (!verified) {
-        const latest = findLatestPrescriptionFor({
+    const optionalRx = rem.isRxRequired
+      ? findVerifiedPrescriptionFor({
           medicineId: rem.medicineId,
           name: rem.medicineName,
-        });
-        if (latest?.status === 'PENDING') {
-          showToast(`Pending Verification: ${rem.medicineName} ordering is locked until verified.`);
-          setTab('prescriptions');
-          return;
-        }
-        const matchedMed = allMedicines.find((m) => m.id === rem.medicineId);
-        if (matchedMed) {
-          setRxGate({ medicine: matchedMed, intent: 'order' });
-        } else {
-          showToast(`Verified prescription required before ordering ${rem.medicineName}.`);
-          setTab('prescriptions');
-        }
-        return;
-      }
-      setOrderTarget({
-        medicineId: rem.medicineId,
-        medicineName: rem.medicineName,
-        strength: rem.dosage,
-        dosageForm: rem.dosageForm,
-        imageUrl: rem.imageUrl,
-        isRxRequired: true,
-        verifiedPrescriptionId: verified.id,
-        verifiedPrescriptionName: verified.fileName,
-      });
-      return;
-    }
-
+        })
+      : undefined;
     setOrderTarget({
       medicineId: rem.medicineId,
       medicineName: rem.medicineName,
       strength: rem.dosage,
       dosageForm: rem.dosageForm,
       imageUrl: rem.imageUrl,
-      isRxRequired: false,
+      isRxRequired: Boolean(rem.isRxRequired),
+      verifiedPrescriptionId: optionalRx?.id ?? null,
+      verifiedPrescriptionName: optionalRx?.fileName ?? null,
     });
   };
 
   const handleMedicineOrderClick = (med: Medicine) => {
-    if (med.isRxRequired) {
-      const verifiedRx = findVerifiedPrescriptionFor({ medicineId: med.id, name: med.name });
-      if (!verifiedRx) {
-        const latest = findLatestPrescriptionFor({ medicineId: med.id, name: med.name });
-        if (latest?.status === 'PENDING') {
-          showToast(`Pending Verification: ordering for ${med.name} is locked until verified.`);
-          setTab('prescriptions');
-          return;
-        }
-        setRxGate({ medicine: med, intent: 'order' });
-        return;
-      }
-      setOrderTarget({
-        medicineId: med.id,
-        medicineName: med.name,
-        strength: med.strength,
-        dosageForm: med.dosageForm,
-        imageUrl: med.imageUrl,
-        isRxRequired: true,
-        verifiedPrescriptionId: verifiedRx.id,
-        verifiedPrescriptionName: verifiedRx.fileName,
-      });
-      return;
-    }
+    const optionalRx = med.isRxRequired
+      ? findVerifiedPrescriptionFor({ medicineId: med.id, name: med.name })
+      : undefined;
     setOrderTarget({
       medicineId: med.id,
       medicineName: med.name,
       strength: med.strength,
       dosageForm: med.dosageForm,
       imageUrl: med.imageUrl,
-      isRxRequired: false,
+      isRxRequired: Boolean(med.isRxRequired),
+      verifiedPrescriptionId: optionalRx?.id ?? null,
+      verifiedPrescriptionName: optionalRx?.fileName ?? null,
     });
   };
 
@@ -3241,37 +3259,14 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                             >
                               {t.addToSchedule}
                             </button>
-                            {isPendingRx ? (
-                              <button
-                                type="button"
-                                disabled
-                                className="inline-flex items-center justify-center gap-1 rounded-xl bg-slate-200 px-2.5 py-2 text-xs font-semibold text-slate-500 cursor-not-allowed whitespace-nowrap"
-                              >
-                                <Lock className="h-3 w-3 shrink-0" />
-                                <span className="truncate">Order Locked</span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleMedicineOrderClick(med)}
-                                className={`inline-flex items-center justify-center gap-1 rounded-xl px-2.5 py-2 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap ${
-                                  med.isRxRequired && !rxVerified
-                                    ? isRejectedRx
-                                      ? 'bg-red-600 hover:bg-red-700'
-                                      : 'bg-amber-600 hover:bg-amber-700'
-                                    : 'bg-[#0D9488] hover:bg-teal-700'
-                                }`}
-                              >
-                                <span className="truncate">
-                                  {med.isRxRequired && !rxVerified
-                                    ? isRejectedRx
-                                      ? 'Re-upload Rx'
-                                      : 'Verify Rx to Order'
-                                    : t.orderOnline}
-                                </span>
-                                <ArrowUpRight className="h-3 w-3 shrink-0" />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleMedicineOrderClick(med)}
+                              className="inline-flex items-center justify-center gap-1 rounded-xl bg-[#0D9488] hover:bg-teal-700 px-2.5 py-2 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <span className="truncate">{t.orderOnline}</span>
+                              <ArrowUpRight className="h-3 w-3 shrink-0" />
+                            </button>
                           </div>
                         </div>
                       </article>
@@ -3591,15 +3586,43 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                       <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                         <th className="px-6 py-3">Medicine</th>
                         <th className="px-4 py-3">Pharmacy Partner</th>
-                        <th className="px-4 py-3">Clicked At</th>
+                        <th className="px-4 py-3">Status</th>
+                        <th className="px-4 py-3">Ordered At</th>
                         <th className="px-6 py-3 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-sm">
-                      {orderLogs.map((log) => (
+                      {orderLogs.map((log) => {
+                        const st = log.orderStatus || 'Pending';
+                        const badgeClass =
+                          st === 'Delivered'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : st === 'Cancelled'
+                              ? 'bg-red-50 text-red-700 border-red-200'
+                              : st === 'Dispatched'
+                                ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                : st === 'Processing' || st === 'Confirmed'
+                                  ? 'bg-teal-50 text-teal-700 border-teal-200'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200';
+                        return (
                         <tr key={log.id} className="hover:bg-slate-50/50">
-                          <td className="px-6 py-3.5 font-medium text-slate-900">{log.medicineName}</td>
+                          <td className="px-6 py-3.5 font-medium text-slate-900">
+                            <div>{log.medicineName}</div>
+                            {log.orderCode && (
+                              <div className="font-mono text-[10px] text-slate-400">{log.orderCode}</div>
+                            )}
+                          </td>
                           <td className="px-4 py-3.5 text-xs text-slate-700">{log.pharmacyPartner}</td>
+                          <td className="px-4 py-3.5">
+                            <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${badgeClass}`}>
+                              {st}
+                            </span>
+                            {log.orderNotes && log.orderNotes !== 'Created from patient pharmacy order flow' && (
+                              <p className="mt-0.5 text-[10px] text-slate-500 max-w-[180px] truncate" title={log.orderNotes}>
+                                {log.orderNotes}
+                              </p>
+                            )}
+                          </td>
                           <td className="px-4 py-3.5 text-xs text-slate-500 tabular-nums">
                             {formatDateTimeShort(log.clickedAt)}
                           </td>
@@ -3626,7 +3649,8 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                             </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

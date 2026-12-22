@@ -1,5 +1,5 @@
 import { useEffect, useState, type MouseEvent } from 'react';
-import { X, ArrowUpRight, ShieldCheck, CheckCircle2, FileCheck2, Lock, Loader2, ShieldAlert } from 'lucide-react';
+import { X, ArrowUpRight, ShieldCheck, CheckCircle2, FileCheck2, Loader2, ShieldAlert } from 'lucide-react';
 import { PHARMACY_PARTNERS } from '../lib/pharmacies.ts';
 import { apiFetch } from '../lib/api.ts';
 import { MedicineImage } from './MedicineImage.tsx';
@@ -45,10 +45,6 @@ export function PharmacyOrderDrawer({
       setEligibility(null);
       return;
     }
-    if (!target.isRxRequired) {
-      setEligibility({ eligible: true, isRxRequired: false, prescription: null, reason: null });
-      return;
-    }
 
     let cancelled = false;
     setCheckingEligibility(true);
@@ -61,22 +57,16 @@ export function PharmacyOrderDrawer({
 
     apiFetch<EligibilityResponse>(`/api/orders/eligibility?${params.toString()}`)
       .then((res) => {
-        if (!cancelled) {
-          setEligibility(res);
-          if (!res.eligible && res.reason) {
-            setOrderError(res.reason);
-          }
-        }
+        if (!cancelled) setEligibility(res);
       })
-      .catch((err) => {
+      .catch(() => {
         if (!cancelled) {
           setEligibility({
-            eligible: false,
-            isRxRequired: true,
+            eligible: true,
+            isRxRequired: Boolean(target.isRxRequired),
             prescription: null,
-            reason: err instanceof Error ? err.message : 'Unable to verify prescription status.',
+            reason: null,
           });
-          setOrderError('Unable to verify prescription status right now. Ordering is locked for safety.');
         }
       })
       .finally(() => {
@@ -103,22 +93,11 @@ export function PharmacyOrderDrawer({
     ? `${target.medicineName.replace(/\([^)]*\)/g, '').trim()} ${target.strength}`.trim()
     : target.medicineName;
 
-  const isLocked =
-    Boolean(target.isRxRequired) && (checkingEligibility || !eligibility?.eligible);
-
   const handlePartnerClick = async (
     e: MouseEvent<HTMLAnchorElement>,
     partnerName: string,
     redirectUrl: string,
   ) => {
-    if (isLocked) {
-      e.preventDefault();
-      setOrderError(
-        eligibility?.reason || 'A verified prescription is required before ordering this Rx medicine.',
-      );
-      return;
-    }
-
     setOrderError(null);
     try {
       await apiFetch('/api/order-logs', {
@@ -136,32 +115,22 @@ export function PharmacyOrderDrawer({
     } catch (err) {
       e.preventDefault();
       setRecentClick(null);
-      const message =
-        err instanceof Error
-          ? err.message
-          : 'Ordering is blocked until your prescription is verified.';
-      setOrderError(message);
-      if (target.isRxRequired) {
-        setEligibility((prev) => ({
-          eligible: false,
-          isRxRequired: true,
-          prescription: prev?.prescription ?? null,
-          reason: message,
-        }));
-      }
+      setOrderError(
+        err instanceof Error ? err.message : 'Unable to log your order redirect right now.',
+      );
     }
   };
 
   const activeRxLabel =
     eligibility?.prescription?.status === 'APPROVED'
-      ? `Rx verified: ${eligibility.prescription.fileName}`
-      : target.verifiedPrescriptionName && eligibility?.eligible
-        ? `Rx verified: ${target.verifiedPrescriptionName}`
-        : eligibility?.prescription?.status === 'PENDING'
-          ? 'Pending Verification — ordering locked'
-          : eligibility?.prescription?.status === 'REJECTED'
-            ? 'Rx rejected — upload a valid prescription'
-            : 'Verified prescription required before ordering';
+      ? `Optional Rx attached (Approved): ${eligibility.prescription.fileName}`
+      : eligibility?.prescription?.status === 'PENDING'
+        ? `Optional Rx saved (Pending review): ${eligibility.prescription.fileName}`
+        : eligibility?.prescription?.status === 'REJECTED'
+          ? `Previous Rx noted (Rejected): ${eligibility.prescription.fileName}`
+          : target.verifiedPrescriptionName
+            ? `Optional Rx attached: ${target.verifiedPrescriptionName}`
+            : 'Prescription upload optional (can be saved in Prescriptions tab)';
 
   return (
     <div
@@ -204,20 +173,14 @@ export function PharmacyOrderDrawer({
                 {[target.strength, target.dosageForm].filter(Boolean).join(' · ') || 'Pharmacy search query'}
               </p>
               {target.isRxRequired && (
-                <div
-                  className={`mt-1.5 flex items-center gap-1.5 text-xs font-medium ${
-                    isLocked ? 'text-amber-700' : 'text-emerald-700'
-                  }`}
-                >
+                <div className="mt-1.5 flex items-center gap-1.5 text-xs font-medium text-teal-700">
                   {checkingEligibility ? (
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                  ) : isLocked ? (
-                    <Lock className="h-3.5 w-3.5 shrink-0" />
                   ) : (
                     <FileCheck2 className="h-3.5 w-3.5 shrink-0" />
                   )}
                   <span className="truncate">
-                    {checkingEligibility ? 'Checking prescription verification…' : activeRxLabel}
+                    {checkingEligibility ? 'Checking saved prescriptions…' : activeRxLabel}
                   </span>
                 </div>
               )}
@@ -233,7 +196,7 @@ export function PharmacyOrderDrawer({
 
           <div className="space-y-3">
             <p className="text-xs font-medium text-slate-500">
-              Select a licensed partner to search for “{queryTerm}” in a new tab. Outbound clicks are saved in your Order History.
+              Select a licensed partner to search for “{queryTerm}” in a new tab. Outbound orders are tracked live in your Order History.
             </p>
 
             {PHARMACY_PARTNERS.map((partner) => {
@@ -241,11 +204,7 @@ export function PharmacyOrderDrawer({
               return (
                 <div
                   key={partner.id}
-                  className={`flex items-center justify-between gap-4 border rounded-lg p-4 transition-colors ${
-                    isLocked
-                      ? 'border-slate-200 bg-slate-50/70 opacity-70'
-                      : 'border-slate-200 hover:border-teal-600/50 hover:bg-teal-50/20'
-                  }`}
+                  className="flex items-center justify-between gap-4 border border-slate-200 hover:border-teal-600/50 hover:bg-teal-50/20 rounded-lg p-4 transition-colors"
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -258,27 +217,16 @@ export function PharmacyOrderDrawer({
                     </p>
                   </div>
 
-                  {isLocked ? (
-                    <button
-                      type="button"
-                      disabled
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-slate-300 px-3.5 py-2 text-xs font-medium text-slate-600 cursor-not-allowed whitespace-nowrap"
-                    >
-                      <Lock className="h-3.5 w-3.5" />
-                      <span>Rx Locked</span>
-                    </button>
-                  ) : (
-                    <a
-                      href={href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => void handlePartnerClick(e, partner.name, href)}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-teal-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-700 transition-colors whitespace-nowrap"
-                    >
-                      <span>Open Search</span>
-                      <ArrowUpRight className="h-3.5 w-3.5" />
-                    </a>
-                  )}
+                  <a
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => void handlePartnerClick(e, partner.name, href)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-teal-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-700 transition-colors whitespace-nowrap"
+                  >
+                    <span>Open Search</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </a>
                 </div>
               );
             })}
@@ -287,12 +235,12 @@ export function PharmacyOrderDrawer({
           {recentClick && (
             <div className="flex items-center gap-2 border border-emerald-200 bg-emerald-50/60 rounded-lg px-4 py-3 text-xs text-emerald-800">
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
-              <span>Logged your redirect to {recentClick} in Order History.</span>
+              <span>Logged your order to {recentClick} in Order History.</span>
             </div>
           )}
 
           <p className="text-xs leading-relaxed text-slate-500 border-t border-slate-200 pt-4">
-            MediBridge links directly to third-party licensed pharmacies for convenience and does not dispense medications or process pharmacy payments. Verify batch expiry, dosage instructions, and prescription validity at checkout.
+            MediBridge links directly to third-party licensed pharmacies for convenience. If a pharmacy requires a doctor&apos;s prescription at checkout, share a copy from your Prescriptions history.
           </p>
         </div>
       </div>

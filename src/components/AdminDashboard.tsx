@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   LayoutDashboard,
   Pill,
-  Boxes,
   ShoppingBag,
   FileCheck2,
   Users,
@@ -19,14 +18,11 @@ import {
   Printer,
   CheckCircle2,
   XCircle,
-  AlertTriangle,
-  Package,
   IndianRupee,
   RefreshCw,
   ShieldAlert,
   Upload,
   Eye,
-  Clock,
   Ban,
   Check,
   ChevronDown,
@@ -40,7 +36,7 @@ import { BrandLogo } from './BrandLogo.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { MedicineImage } from './MedicineImage.tsx';
 
-type AdminTab = 'overview' | 'medicines' | 'inventory' | 'orders' | 'prescriptions' | 'customers' | 'analytics';
+type AdminTab = 'overview' | 'medicines' | 'orders' | 'prescriptions' | 'customers' | 'analytics';
 
 interface AdminDashboardProps {
   user: AppUser;
@@ -82,11 +78,6 @@ interface OverviewPayload {
   lowStockPreview: Medicine[];
   expiringPreview: Medicine[];
   notifications: AdminNotification[];
-}
-
-interface InventoryItem extends Medicine {
-  daysToExpiry: number | null;
-  inventoryStatus: 'IN_STOCK' | 'LOW_STOCK' | 'EXPIRING_SOON' | 'EXPIRED' | 'OUT_OF_STOCK';
 }
 
 interface AdminOrderRow {
@@ -237,7 +228,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
   // Live DB states
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [medicines, setMedicines] = useState<Medicine[]>([]);
-  const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [orders, setOrders] = useState<AdminOrderRow[]>([]);
   const [prescriptions, setPrescriptions] = useState<AdminRxRow[]>([]);
   const [customers, setCustomers] = useState<AdminCustomerRow[]>([]);
@@ -254,15 +244,12 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
     name: '',
     genericName: '',
     activeIngredient: '',
-    category: 'Analgesic',
+    category: '',
     dosageForm: 'Tablet',
-    strength: '500mg',
+    strength: '',
     manufacturer: '',
     usedFor: '',
-    price: '120',
-    stockQuantity: '50',
-    lowStockThreshold: '10',
-    expiryDate: '',
+    price: '',
     isRxRequired: false,
     imageUrl: '',
   });
@@ -278,9 +265,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
   // Customer order history drawer/modal
   const [selectedCustomer, setSelectedCustomer] = useState<AdminCustomerRow | null>(null);
 
-  // Inventory inline editing drafts
-  const [stockDrafts, setStockDrafts] = useState<Record<number, { stock: string; expiry: string }>>({});
-
   // Analytics view mode & Print PDF preview modal
   const [salesRange, setSalesRange] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [printPreviewOpen, setPrintPreviewOpen] = useState(false);
@@ -290,14 +274,13 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
     window.setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 3200);
   }, []);
 
-  const loadAllData = useCallback(async () => {
-    setLoading(true);
+  const loadAllData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
-      const [ov, meds, inv, ord, rx, cust, logs] = await Promise.all([
+      const [ov, meds, ord, rx, cust, logs] = await Promise.all([
         apiFetch<OverviewPayload>('/api/admin/overview'),
         apiFetch<{ medicines: Medicine[] }>('/api/admin/medicines'),
-        apiFetch<{ items: InventoryItem[] }>('/api/admin/inventory'),
         apiFetch<{ orders: AdminOrderRow[] }>('/api/admin/orders'),
         apiFetch<{ prescriptions: AdminRxRow[] }>('/api/admin/prescriptions'),
         apiFetch<{ customers: AdminCustomerRow[] }>('/api/admin/customers'),
@@ -305,20 +288,40 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
       ]);
       setOverview(ov);
       setMedicines(meds.medicines);
-      setInventory(inv.items);
       setOrders(ord.orders);
       setPrescriptions(rx.prescriptions);
       setCustomers(cust.customers);
       setAuditLogs(logs.logs);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load admin workspace.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Unable to load admin workspace.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadAllData();
+  }, [loadAllData]);
+
+  useEffect(() => {
+    const token = getSessionToken();
+    if (!token || typeof EventSource === 'undefined') return;
+    const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+    const handleSync = () => {
+      void loadAllData(true);
+    };
+    es.addEventListener('sync', handleSync);
+    es.addEventListener('order_updated', handleSync);
+    es.addEventListener('prescription_updated', handleSync);
+    es.addEventListener('medicine_updated', handleSync);
+    es.onerror = () => {
+      // Browser auto-reconnects SSE; keep quiet.
+    };
+    return () => {
+      es.close();
+    };
   }, [loadAllData]);
 
   const categories = useMemo(
@@ -342,8 +345,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
     list.sort((a, b) => {
       if (medSort === 'price_desc') return (b.price ?? 0) - (a.price ?? 0);
       if (medSort === 'price_asc') return (a.price ?? 0) - (b.price ?? 0);
-      if (medSort === 'stock_asc') return (a.stockQuantity ?? 0) - (b.stockQuantity ?? 0);
-      if (medSort === 'expiry_asc') return (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999');
       return a.name.localeCompare(b.name);
     });
     return list;
@@ -395,15 +396,12 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
       name: '',
       genericName: '',
       activeIngredient: '',
-      category: 'Analgesic',
+      category: '',
       dosageForm: 'Tablet',
-      strength: '500mg',
+      strength: '',
       manufacturer: '',
       usedFor: '',
-      price: '120',
-      stockQuantity: '50',
-      lowStockThreshold: '10',
-      expiryDate: new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10),
+      price: '',
       isRxRequired: false,
       imageUrl: '',
     });
@@ -414,17 +412,14 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
     setEditingMed(m);
     setMedForm({
       name: m.name,
-      genericName: m.genericName,
-      activeIngredient: m.activeIngredient,
-      category: m.category,
-      dosageForm: m.dosageForm,
-      strength: m.strength,
-      manufacturer: m.manufacturer,
-      usedFor: m.usedFor,
-      price: String(m.price ?? 120),
-      stockQuantity: String(m.stockQuantity ?? 50),
-      lowStockThreshold: String(m.lowStockThreshold ?? 10),
-      expiryDate: m.expiryDate || '',
+      genericName: m.genericName || '',
+      activeIngredient: m.activeIngredient || '',
+      category: m.category || '',
+      dosageForm: m.dosageForm || 'Tablet',
+      strength: m.strength || '',
+      manufacturer: m.manufacturer || '',
+      usedFor: m.usedFor || '',
+      price: m.price ? String(m.price) : '',
       isRxRequired: m.isRxRequired,
       imageUrl: m.imageUrl || '',
     });
@@ -443,25 +438,37 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
 
   const handleSaveMedicine = async (e: FormEvent) => {
     e.preventDefault();
+    const trimmedName = medForm.name.trim();
+    if (!trimmedName) {
+      showToast('Medicine name is required.');
+      return;
+    }
     try {
       const payload = {
-        ...medForm,
-        price: Number(medForm.price),
-        stockQuantity: Number(medForm.stockQuantity),
-        lowStockThreshold: Number(medForm.lowStockThreshold),
+        name: trimmedName,
+        genericName: medForm.genericName.trim() || undefined,
+        activeIngredient: medForm.activeIngredient.trim() || undefined,
+        category: medForm.category.trim() || undefined,
+        dosageForm: medForm.dosageForm || undefined,
+        strength: medForm.strength.trim() || undefined,
+        manufacturer: medForm.manufacturer.trim() || undefined,
+        usedFor: medForm.usedFor.trim() || undefined,
+        price: medForm.price.trim() === '' ? undefined : Number(medForm.price),
+        isRxRequired: medForm.isRxRequired,
+        imageUrl: medForm.imageUrl || undefined,
       };
       if (editingMed) {
         await apiFetch(`/api/admin/medicines/${editingMed.id}`, {
           method: 'PATCH',
           body: JSON.stringify(payload),
         });
-        showToast(`Updated ${medForm.name}`);
+        showToast(`Updated ${trimmedName}`);
       } else {
         await apiFetch('/api/admin/medicines', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        showToast(`Added ${medForm.name}`);
+        showToast(`Added ${trimmedName}`);
       }
       setMedModalOpen(false);
       await loadAllData();
@@ -479,22 +486,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
       await loadAllData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not delete medicine.');
-    }
-  };
-
-  const handleUpdateInventory = async (item: InventoryItem) => {
-    const draft = stockDrafts[item.id];
-    const nextStock = draft ? Number(draft.stock) : item.stockQuantity ?? 0;
-    const nextExpiry = draft ? draft.expiry : item.expiryDate ?? '';
-    try {
-      await apiFetch(`/api/admin/inventory/${item.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ stockQuantity: nextStock, expiryDate: nextExpiry || undefined }),
-      });
-      showToast(`Updated stock for ${item.name}`);
-      await loadAllData();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to update stock.');
     }
   };
 
@@ -568,12 +559,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
   const navItems: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'medicines', label: 'Medicines', icon: Pill },
-    {
-      id: 'inventory',
-      label: 'Inventory',
-      icon: Boxes,
-      badge: (overview?.kpis.lowStockMedicines ?? 0) + (overview?.kpis.expiringMedicines ?? 0),
-    },
     { id: 'orders', label: 'Orders', icon: ShoppingBag, badge: orders.filter((o) => o.status === 'Pending').length },
     { id: 'prescriptions', label: 'Prescriptions', icon: FileCheck2, badge: overview?.kpis.pendingPrescriptions ?? 0 },
     { id: 'customers', label: 'Customers', icon: Users },
@@ -724,9 +709,9 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 aria-label="Notifications"
               >
                 <Bell className="h-4 w-4" />
-                {(overview?.notifications.length ?? 0) > 0 && (
+                {(overview?.notifications ?? []).filter((n) => n.type === 'ORDER' || n.type === 'PRESCRIPTION').length > 0 && (
                   <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-red-600 px-1 text-[9px] font-bold text-white">
-                    {overview!.notifications.length}
+                    {(overview?.notifications ?? []).filter((n) => n.type === 'ORDER' || n.type === 'PRESCRIPTION').length}
                   </span>
                 )}
               </button>
@@ -743,36 +728,37 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                     </button>
                   </div>
                   <div className="max-h-72 overflow-y-auto space-y-1.5">
-                    {(overview?.notifications ?? []).length === 0 ? (
+                    {(overview?.notifications ?? []).filter((n) => n.type === 'ORDER' || n.type === 'PRESCRIPTION').length === 0 ? (
                       <p className="py-4 text-center text-xs text-slate-500">All clear — no active alerts.</p>
                     ) : (
-                      overview!.notifications.map((n) => (
-                        <button
-                          key={n.id}
-                          type="button"
-                          onClick={() => {
-                            setNotifOpen(false);
-                            if (n.type === 'ORDER') setTab('orders');
-                            else if (n.type === 'PRESCRIPTION') setTab('prescriptions');
-                            else setTab('inventory');
-                          }}
-                          className="w-full text-left rounded-xl p-2 hover:bg-slate-50 border border-transparent hover:border-slate-200 cursor-pointer"
-                        >
-                          <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                            <span
-                              className={`h-2 w-2 rounded-full shrink-0 ${
-                                n.severity === 'danger'
-                                  ? 'bg-red-500'
-                                  : n.severity === 'warning'
-                                    ? 'bg-amber-500'
-                                    : 'bg-[#0D9488]'
-                              }`}
-                            />
-                            <span className="truncate">{n.title}</span>
-                          </p>
-                          <p className="text-[11px] text-slate-500 pl-3.5 truncate">{n.detail}</p>
-                        </button>
-                      ))
+                      (overview?.notifications ?? [])
+                        .filter((n) => n.type === 'ORDER' || n.type === 'PRESCRIPTION')
+                        .map((n) => (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={() => {
+                              setNotifOpen(false);
+                              if (n.type === 'ORDER') setTab('orders');
+                              else setTab('prescriptions');
+                            }}
+                            className="w-full text-left rounded-xl p-2 hover:bg-slate-50 border border-transparent hover:border-slate-200 cursor-pointer"
+                          >
+                            <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                              <span
+                                className={`h-2 w-2 rounded-full shrink-0 ${
+                                  n.severity === 'danger'
+                                    ? 'bg-red-500'
+                                    : n.severity === 'warning'
+                                      ? 'bg-amber-500'
+                                      : 'bg-[#0D9488]'
+                                }`}
+                              />
+                              <span className="truncate">{n.title}</span>
+                            </p>
+                            <p className="text-[11px] text-slate-500 pl-3.5 truncate">{n.detail}</p>
+                          </button>
+                        ))
                     )}
                   </div>
                 </div>
@@ -841,14 +827,12 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
           {/* ================= TAB 1: OVERVIEW ================= */}
           {tab === 'overview' && (
             <div className="space-y-6">
-              <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3 sm:gap-4">
+              <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3 sm:gap-4">
                 {[
                   { label: 'Total Medicines', value: overview?.kpis.totalMedicines ?? 0, icon: Pill, tone: 'text-[#0D9488] bg-teal-50' },
                   { label: 'Total Orders', value: overview?.kpis.totalOrders ?? 0, icon: ShoppingBag, tone: 'text-blue-700 bg-blue-50' },
                   { label: 'Customers', value: overview?.kpis.registeredCustomers ?? 0, icon: Users, tone: 'text-indigo-700 bg-indigo-50' },
                   { label: 'Pending Rx', value: overview?.kpis.pendingPrescriptions ?? 0, icon: FileCheck2, tone: 'text-amber-700 bg-amber-50' },
-                  { label: 'Low Stock', value: overview?.kpis.lowStockMedicines ?? 0, icon: AlertTriangle, tone: 'text-red-700 bg-red-50' },
-                  { label: 'Expiring ≤30d', value: overview?.kpis.expiringMedicines ?? 0, icon: Clock, tone: 'text-orange-700 bg-orange-50' },
                   { label: 'Total Sales', value: `₹${(overview?.kpis.totalSales ?? 0).toLocaleString('en-IN')}`, icon: IndianRupee, tone: 'text-emerald-700 bg-emerald-50' },
                 ].map((kpi) => {
                   const Icon = kpi.icon;
@@ -911,57 +895,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                   </div>
                 </div>
               </div>
-
-              <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-display text-base font-bold text-[#0F172A]">Low Stock &amp; Expiring Soon</h2>
-                  <button
-                    type="button"
-                    onClick={() => setTab('inventory')}
-                    className="text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer"
-                  >
-                    Manage inventory
-                  </button>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="border-b border-slate-200 text-slate-500">
-                      <tr>
-                        <th className="py-2 pr-3 font-semibold">Medicine</th>
-                        <th className="py-2 pr-3 font-semibold">Category</th>
-                        <th className="py-2 pr-3 font-semibold">Stock</th>
-                        <th className="py-2 pr-3 font-semibold">Expiry Date</th>
-                        <th className="py-2 font-semibold">Alert</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {[...(overview?.lowStockPreview ?? []), ...(overview?.expiringPreview ?? [])]
-                        .filter((m, idx, arr) => arr.findIndex((x) => x.id === m.id) === idx)
-                        .slice(0, 8)
-                        .map((m) => {
-                          const isLow = (m.stockQuantity ?? 0) <= (m.lowStockThreshold ?? 10);
-                          return (
-                            <tr key={m.id}>
-                              <td className="py-2.5 pr-3 font-semibold text-slate-900">{m.name}</td>
-                              <td className="py-2.5 pr-3 text-slate-600">{m.category}</td>
-                              <td className="py-2.5 pr-3 tabular-nums font-semibold">{m.stockQuantity ?? 0}</td>
-                              <td className="py-2.5 pr-3 tabular-nums text-slate-600">{m.expiryDate || '—'}</td>
-                              <td className="py-2.5">
-                                <span
-                                  className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                                    isLow ? statusBadgeClasses('LOW_STOCK') : statusBadgeClasses('EXPIRING_SOON')
-                                  }`}
-                                >
-                                  {isLow ? 'Low Stock' : 'Expiring Soon'}
-                                </span>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
             </div>
           )}
 
@@ -989,8 +922,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                     <option value="name_asc">Sort: Name (A–Z)</option>
                     <option value="price_asc">Sort: Price (Low–High)</option>
                     <option value="price_desc">Sort: Price (High–Low)</option>
-                    <option value="stock_asc">Sort: Stock (Lowest)</option>
-                    <option value="expiry_asc">Sort: Expiry (Soonest)</option>
                   </select>
                 </div>
                 <button
@@ -1012,8 +943,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                         <th className="py-3 px-3 font-semibold">Category</th>
                         <th className="py-3 px-3 font-semibold">Form / Strength</th>
                         <th className="py-3 px-3 font-semibold">Price</th>
-                        <th className="py-3 px-3 font-semibold">Stock</th>
-                        <th className="py-3 px-3 font-semibold">Expiry</th>
                         <th className="py-3 px-3 font-semibold">Rx</th>
                         <th className="py-3 px-4 text-right font-semibold">Actions</th>
                       </tr>
@@ -1034,9 +963,9 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                           </td>
                           <td className="py-3 px-3 text-slate-700">{m.category}</td>
                           <td className="py-3 px-3 text-slate-600">{m.dosageForm} · {m.strength}</td>
-                          <td className="py-3 px-3 font-semibold tabular-nums">₹{m.price ?? 120}</td>
-                          <td className="py-3 px-3 tabular-nums font-semibold">{m.stockQuantity ?? 50}</td>
-                          <td className="py-3 px-3 tabular-nums text-slate-600">{m.expiryDate || '—'}</td>
+                          <td className="py-3 px-3 font-semibold tabular-nums">
+                            {m.price ? `₹${m.price}` : '—'}
+                          </td>
                           <td className="py-3 px-3">
                             <span
                               className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ${
@@ -1066,106 +995,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                           </td>
                         </tr>
                       ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ================= TAB 3: INVENTORY ================= */}
-          {tab === 'inventory' && (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                <div className="flex items-center gap-2 text-xs text-slate-600">
-                  <Package className="h-4 w-4 text-[#0D9488]" />
-                  <span>Live stock tracking, expiry monitoring, and inline quantity updates.</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleExportCsv('inventory')}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#0D9488] px-3.5 py-2 text-xs font-semibold text-[#0D9488] hover:bg-teal-50 cursor-pointer"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>Export Inventory CSV</span>
-                </button>
-              </div>
-              <div className="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                      <tr>
-                        <th className="py-3 px-4 font-semibold">Medicine</th>
-                        <th className="py-3 px-3 font-semibold">Status</th>
-                        <th className="py-3 px-3 font-semibold">Quantity</th>
-                        <th className="py-3 px-3 font-semibold">Expiry Date</th>
-                        <th className="py-3 px-3 font-semibold">Days Left</th>
-                        <th className="py-3 px-4 text-right font-semibold">Save</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {inventory.map((item) => {
-                        const draft = stockDrafts[item.id] ?? {
-                          stock: String(item.stockQuantity ?? 0),
-                          expiry: item.expiryDate || '',
-                        };
-                        return (
-                          <tr key={item.id}>
-                            <td className="py-2.5 px-4">
-                              <p className="font-bold text-slate-900">{item.name}</p>
-                              <p className="text-[11px] text-slate-500">{item.category} · Min {item.lowStockThreshold ?? 10}</p>
-                            </td>
-                            <td className="py-2.5 px-3">
-                              <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeClasses(item.inventoryStatus)}`}>
-                                {item.inventoryStatus.replace(/_/g, ' ')}
-                              </span>
-                            </td>
-                            <td className="py-2.5 px-3">
-                              <input
-                                type="number"
-                                min={0}
-                                value={draft.stock}
-                                onChange={(e) =>
-                                  setStockDrafts((prev) => ({
-                                    ...prev,
-                                    [item.id]: { ...draft, stock: e.target.value },
-                                  }))
-                                }
-                                className="w-20 rounded-lg border border-slate-300 px-2 py-1 text-xs tabular-nums"
-                              />
-                            </td>
-                            <td className="py-2.5 px-3">
-                              <input
-                                type="date"
-                                value={draft.expiry}
-                                onChange={(e) =>
-                                  setStockDrafts((prev) => ({
-                                    ...prev,
-                                    [item.id]: { ...draft, expiry: e.target.value },
-                                  }))
-                                }
-                                className="rounded-lg border border-slate-300 px-2 py-1 text-xs"
-                              />
-                            </td>
-                            <td className="py-2.5 px-3 tabular-nums text-slate-600">
-                              {item.daysToExpiry === null
-                                ? '—'
-                                : item.daysToExpiry < 0
-                                  ? `${Math.abs(item.daysToExpiry)}d ago`
-                                  : `${item.daysToExpiry}d`}
-                            </td>
-                            <td className="py-2.5 px-4 text-right">
-                              <button
-                                type="button"
-                                onClick={() => void handleUpdateInventory(item)}
-                                className="rounded-lg bg-[#0D9488] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-teal-700 cursor-pointer"
-                              >
-                                Update
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1449,7 +1278,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Inventory CSV
+                    Catalog CSV
                   </button>
                   <button
                     type="button"
@@ -1506,25 +1335,32 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
             className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h2 className="font-display text-lg font-bold text-[#0F172A]">
-                {editingMed ? 'Edit Medicine' : 'Add New Medicine'}
-              </h2>
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#0F172A]">
+                  {editingMed ? 'Edit Medicine' : 'Add New Medicine'}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Only the medicine name is required. All other fields are optional.
+                </p>
+              </div>
               <button type="button" onClick={() => setMedModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer">
                 <X className="h-5 w-5" />
               </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
-              <label className="space-y-1">
+              <label className="space-y-1 sm:col-span-2">
                 <span className="font-semibold text-slate-700">Medicine Name *</span>
                 <input
                   required
+                  autoFocus
+                  placeholder="e.g., Dolo 650"
                   value={medForm.name}
                   onChange={(e) => setMedForm({ ...medForm, name: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0D9488] focus:outline-none"
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Generic Name</span>
+                <span className="font-semibold text-slate-700">Generic Name (optional)</span>
                 <input
                   value={medForm.genericName}
                   onChange={(e) => setMedForm({ ...medForm, genericName: e.target.value })}
@@ -1532,15 +1368,16 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Category</span>
+                <span className="font-semibold text-slate-700">Category (optional)</span>
                 <input
+                  placeholder="e.g., Analgesic"
                   value={medForm.category}
                   onChange={(e) => setMedForm({ ...medForm, category: e.target.value })}
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Manufacturer</span>
+                <span className="font-semibold text-slate-700">Manufacturer (optional)</span>
                 <input
                   value={medForm.manufacturer}
                   onChange={(e) => setMedForm({ ...medForm, manufacturer: e.target.value })}
@@ -1548,7 +1385,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Dosage Form</span>
+                <span className="font-semibold text-slate-700">Dosage Form (optional)</span>
                 <select
                   value={medForm.dosageForm}
                   onChange={(e) => setMedForm({ ...medForm, dosageForm: e.target.value })}
@@ -1560,60 +1397,31 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Dosage Strength</span>
+                <span className="font-semibold text-slate-700">Dosage Strength (optional)</span>
                 <input
+                  placeholder="e.g., 500mg"
                   value={medForm.strength}
                   onChange={(e) => setMedForm({ ...medForm, strength: e.target.value })}
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Price (₹)</span>
+                <span className="font-semibold text-slate-700">Price ₹ (optional)</span>
                 <input
                   type="number"
-                  min={1}
-                  required
+                  min={0}
+                  placeholder="Optional"
                   value={medForm.price}
                   onChange={(e) => setMedForm({ ...medForm, price: e.target.value })}
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 />
               </label>
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Stock Quantity</span>
-                <input
-                  type="number"
-                  min={0}
-                  required
-                  value={medForm.stockQuantity}
-                  onChange={(e) => setMedForm({ ...medForm, stockQuantity: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Low Stock Alert Threshold</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={medForm.lowStockThreshold}
-                  onChange={(e) => setMedForm({ ...medForm, lowStockThreshold: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Expiry Date</span>
-                <input
-                  type="date"
-                  value={medForm.expiryDate}
-                  onChange={(e) => setMedForm({ ...medForm, expiryDate: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
-              </label>
             </div>
             <label className="block space-y-1 text-xs">
-              <span className="font-semibold text-slate-700">Description / Used For *</span>
+              <span className="font-semibold text-slate-700">Description / Used For (optional)</span>
               <textarea
                 rows={2}
-                required
+                placeholder="Optional notes on usage"
                 value={medForm.usedFor}
                 onChange={(e) => setMedForm({ ...medForm, usedFor: e.target.value })}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"

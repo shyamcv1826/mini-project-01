@@ -20,9 +20,11 @@ import { apiFetch, setSessionToken } from '../lib/api.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
 import { detectDefaultCountryCode } from '../lib/phone.ts';
 import {
+  EMAIL_UPPERCASE_ERROR,
   MAX_USER_AGE,
   validateAge,
   validateEmail,
+  validateLoginIdentifier,
   validatePasswordPolicy,
   validatePhone,
   validateUsername,
@@ -140,6 +142,7 @@ export function AuthPortal({
   const [usernameStatus, setUsernameStatus] = useState<'idle' | 'checking' | 'available' | 'taken' | 'invalid'>('idle');
   const [usernameError, setUsernameError] = useState<string | null>(null);
   const [email, setEmail] = useState('');
+  const [emailInlineError, setEmailInlineError] = useState<string | null>(null);
   const [countryCode, setCountryCode] = useState<string>(() => detectDefaultCountryCode());
   const [phoneDigits, setPhoneDigits] = useState('');
   const [password, setPassword] = useState('');
@@ -173,6 +176,8 @@ export function AuthPortal({
   const [resetToken, setResetToken] = useState<string | null>(initialResetToken ?? null);
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [showResetNewPassword, setShowResetNewPassword] = useState(false);
+  const [showResetConfirmPassword, setShowResetConfirmPassword] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
   const [resetSuccess, setResetSuccess] = useState<string | null>(null);
@@ -290,16 +295,28 @@ export function AuthPortal({
       }
     }
 
+    if (mode === 'login') {
+      const idCheck = validateLoginIdentifier(email);
+      if (!idCheck.valid) {
+        const msg = idCheck.error || 'Please enter a valid email address, 10-digit mobile number, or username.';
+        setEmailInlineError(msg);
+        setError(msg);
+        return;
+      }
+      setEmailInlineError(null);
+    }
+
     setLoading(true);
     try {
       if (mode === 'login') {
+        const rawIdentifier = email.trim();
         const res = await apiFetch<{ token: string; user: AppUser }>(
           '/api/auth/login',
           {
             method: 'POST',
             body: JSON.stringify({
-              email: email.trim().toLowerCase(),
-              identifier: email.trim().toLowerCase(),
+              email: rawIdentifier,
+              identifier: rawIdentifier,
               password,
               rememberMe,
             }),
@@ -320,7 +337,7 @@ export function AuthPortal({
             body: JSON.stringify({
               name: name.trim(),
               username: username.trim(),
-              email: email.trim().toLowerCase(),
+              email: email.trim(),
               countryCode,
               phone: phoneDigits ? `${countryCode}${phoneDigits}` : '',
               password,
@@ -764,7 +781,7 @@ export function AuthPortal({
                     </h2>
                     <p className="mt-1 text-xs sm:text-sm text-teal-100/85">
                       {mode === 'login'
-                        ? 'Enter your email/username and password'
+                        ? 'Enter your email, mobile number, or username'
                         : 'Set up your secure MediBridge patient account'}
                     </p>
                   </div>
@@ -825,21 +842,65 @@ export function AuthPortal({
                       </>
                     )}
 
-                    {/* Email or Username (allows emails starting with numbers like 123user@example.com) */}
-                    <div className="relative">
-                      <Mail className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/90" />
-                      <input
-                        id="auth-email"
-                        name="email"
-                        type={mode === 'signup' ? 'email' : 'text'}
-                        required
-                        autoComplete={mode === 'login' ? 'username' : 'email'}
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        placeholder={mode === 'login' ? 'Email or Username' : 'Email Address (e.g. 123user@mail.com)'}
-                        aria-label={mode === 'login' ? 'Email or Username' : 'Email Address'}
-                        className="w-full rounded-lg bg-white/20 pl-11 pr-4 py-3 text-sm font-medium text-white placeholder:text-white/80 border border-white/45 focus:border-teal-200 focus:bg-white/28 focus:outline-none focus:ring-2 focus:ring-teal-300/45 transition-all"
-                      />
+                    {/* Email, 10-digit Indian mobile, or Username */}
+                    <div>
+                      <div className="relative">
+                        <Mail className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/90" />
+                        <input
+                          id="auth-email"
+                          name="email"
+                          type={mode === 'signup' ? 'email' : 'text'}
+                          required
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          autoComplete={mode === 'login' ? 'username' : 'email'}
+                          value={email}
+                          onBeforeInput={(e) => {
+                            const inputData = (e as unknown as { data?: string | null }).data;
+                            if (!inputData || !/[A-Z]/.test(inputData)) return;
+                            const isEmailContext = mode === 'signup' || email.includes('@') || inputData.includes('@');
+                            if (isEmailContext) {
+                              e.preventDefault();
+                              setEmailInlineError(EMAIL_UPPERCASE_ERROR);
+                            }
+                          }}
+                          onPaste={(e) => {
+                            const pasted = e.clipboardData.getData('text');
+                            const isEmailContext = mode === 'signup' || email.includes('@') || pasted.includes('@');
+                            if (isEmailContext && /[A-Z]/.test(pasted)) {
+                              e.preventDefault();
+                              setEmailInlineError(EMAIL_UPPERCASE_ERROR);
+                            }
+                          }}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEmail(val);
+                            const isEmailContext = mode === 'signup' || val.includes('@');
+                            if (isEmailContext && /[A-Z]/.test(val)) {
+                              setEmailInlineError(EMAIL_UPPERCASE_ERROR);
+                            } else {
+                              setEmailInlineError(null);
+                            }
+                          }}
+                          placeholder={
+                            mode === 'login'
+                              ? 'Email, 10-digit mobile, or username'
+                              : 'Email address (lowercase, e.g. 123user@gmail.com)'
+                          }
+                          aria-label={mode === 'login' ? 'Email, mobile number, or username' : 'Email Address'}
+                          className={`w-full rounded-lg bg-white/20 pl-11 pr-4 py-3 text-sm font-medium text-white placeholder:text-white/80 border focus:bg-white/28 focus:outline-none focus:ring-2 transition-all ${
+                            emailInlineError
+                              ? 'border-red-300 focus:border-red-300 focus:ring-red-300/40'
+                              : 'border-white/45 focus:border-teal-200 focus:ring-teal-300/45'
+                          }`}
+                        />
+                      </div>
+                      {emailInlineError && (
+                        <p className="mt-1 text-[11px] font-medium text-red-200" role="alert">
+                          {emailInlineError}
+                        </p>
+                      )}
                     </div>
 
                     {mode === 'signup' && (
@@ -1048,6 +1109,7 @@ export function AuthPortal({
                           onClick={() => {
                             setMode('signup');
                             setError(null);
+                            setEmailInlineError(null);
                           }}
                           className="font-bold text-white underline underline-offset-2 hover:text-teal-200 cursor-pointer"
                         >
@@ -1062,6 +1124,7 @@ export function AuthPortal({
                           onClick={() => {
                             setMode('login');
                             setError(null);
+                            setEmailInlineError(null);
                           }}
                           className="font-bold text-white underline underline-offset-2 hover:text-teal-200 cursor-pointer"
                         >
@@ -1157,10 +1220,35 @@ export function AuthPortal({
                     <input
                       type="email"
                       required
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       autoComplete="email"
                       value={forgotEmail}
-                      onChange={(e) => setForgotEmail(e.target.value)}
-                      placeholder="123user@example.com"
+                      onBeforeInput={(e) => {
+                        const inputData = (e as unknown as { data?: string | null }).data;
+                        if (inputData && /[A-Z]/.test(inputData)) {
+                          e.preventDefault();
+                          setForgotError(EMAIL_UPPERCASE_ERROR);
+                        }
+                      }}
+                      onPaste={(e) => {
+                        const pasted = e.clipboardData.getData('text');
+                        if (/[A-Z]/.test(pasted)) {
+                          e.preventDefault();
+                          setForgotError(EMAIL_UPPERCASE_ERROR);
+                        }
+                      }}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setForgotEmail(val);
+                        if (/[A-Z]/.test(val)) {
+                          setForgotError(EMAIL_UPPERCASE_ERROR);
+                        } else {
+                          setForgotError(null);
+                        }
+                      }}
+                      placeholder="123user@gmail.com (lowercase only)"
                       className="w-full rounded-xl bg-slate-50 pl-10 pr-4 py-2.5 text-sm text-slate-900 border border-slate-200 focus:border-[#0D9488] focus:bg-white focus:outline-none"
                     />
                   </div>
@@ -1241,29 +1329,57 @@ export function AuthPortal({
             ) : (
               <form onSubmit={handleResetPasswordSubmit} className="space-y-3.5">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">New Password</label>
-                  <input
-                    type="password"
-                    required
-                    autoComplete="new-password"
-                    value={resetNewPassword}
-                    onChange={(e) => setResetNewPassword(e.target.value)}
-                    placeholder="Enter strong new password"
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
-                  />
+                  <label htmlFor="reset-new-pw" className="block text-xs font-semibold text-slate-700 mb-1">
+                    New Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="reset-new-pw"
+                      type={showResetNewPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="new-password"
+                      value={resetNewPassword}
+                      onChange={(e) => setResetNewPassword(e.target.value)}
+                      placeholder="Enter strong new password"
+                      className="w-full rounded-xl border border-slate-300 pl-3.5 pr-10 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowResetNewPassword((p) => !p)}
+                      aria-label={showResetNewPassword ? 'Hide new password' : 'Show new password'}
+                      aria-pressed={showResetNewPassword}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#0D9488]/40 cursor-pointer"
+                    >
+                      {showResetNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                   <PasswordChecklist password={resetNewPassword} dark={false} />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm New Password</label>
-                  <input
-                    type="password"
-                    required
-                    autoComplete="new-password"
-                    value={resetConfirmPassword}
-                    onChange={(e) => setResetConfirmPassword(e.target.value)}
-                    placeholder="Repeat new password"
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
-                  />
+                  <label htmlFor="reset-confirm-pw" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Confirm New Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="reset-confirm-pw"
+                      type={showResetConfirmPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="new-password"
+                      value={resetConfirmPassword}
+                      onChange={(e) => setResetConfirmPassword(e.target.value)}
+                      placeholder="Repeat new password"
+                      className="w-full rounded-xl border border-slate-300 pl-3.5 pr-10 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowResetConfirmPassword((p) => !p)}
+                      aria-label={showResetConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                      aria-pressed={showResetConfirmPassword}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#0D9488]/40 cursor-pointer"
+                    >
+                      {showResetConfirmPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </div>
                 <div className="flex justify-end gap-2 pt-1">
                   <button

@@ -19,6 +19,8 @@ import {
   Mail,
   Loader2,
   ExternalLink,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import type { AppUser, OrderRedirectLog, Prescription, Reminder, SavedMedicineSearch } from '../types.ts';
 import { apiFetch } from '../lib/api.ts';
@@ -120,11 +122,16 @@ export function SettingsHub({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showCurrentPw, setShowCurrentPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmNewPw, setShowConfirmNewPw] = useState(false);
   const [changingPw, setChangingPw] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwSuccess, setPwSuccess] = useState<string | null>(null);
   const [sendingResetLink, setSendingResetLink] = useState(false);
   const [resetLinkMsg, setResetLinkMsg] = useState<{ message: string; url?: string } | null>(null);
+
+  const hasPassword = Boolean(user.hasPassword);
 
   // Permissions state
   const [cameraState, setCameraState] = useState<'unknown' | 'granted' | 'denied' | 'unsupported'>('unknown');
@@ -337,26 +344,47 @@ export function SettingsHub({
     e.preventDefault();
     setPwError(null);
     setPwSuccess(null);
+    if (hasPassword && !currentPassword) {
+      setPwError('Please enter your current password.');
+      return;
+    }
     const pwCheck = validatePasswordPolicy(newPassword);
     if (!pwCheck.valid) {
       setPwError(pwCheck.error || 'New password does not meet policy requirements.');
       return;
     }
     if (newPassword !== confirmNewPassword) {
-      setPwError('New passwords do not match.');
+      setPwError('New password and confirm password do not match.');
+      return;
+    }
+    if (hasPassword && currentPassword && newPassword === currentPassword) {
+      setPwError('You cannot reuse a previously used password.');
       return;
     }
     setChangingPw(true);
     try {
-      const res = await apiFetch<{ changed: boolean; message: string }>('/api/auth/change-password', {
-        method: 'POST',
-        body: JSON.stringify({ currentPassword, newPassword }),
-      });
+      const res = await apiFetch<{ changed: boolean; hasPassword?: boolean; message: string }>(
+        '/api/auth/change-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            currentPassword: hasPassword ? currentPassword : '',
+            newPassword,
+            confirmPassword: confirmNewPassword,
+          }),
+        },
+      );
       setPwSuccess(res.message);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
-      onToast('Password updated.');
+      setShowCurrentPw(false);
+      setShowNewPw(false);
+      setShowConfirmNewPw(false);
+      if (res.hasPassword || !hasPassword) {
+        onUserUpdated({ ...user, hasPassword: true });
+      }
+      onToast(hasPassword ? 'Password updated.' : 'Password set.');
     } catch (err) {
       setPwError(err instanceof Error ? err.message : 'Could not change password.');
     } finally {
@@ -876,48 +904,139 @@ export function SettingsHub({
               </div>
             )}
 
-            <form onSubmit={handleChangePassword} className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <input
-                type="password"
-                name="currentPassword"
-                autoComplete="current-password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="Current Password (if set)"
-                className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
-              />
-              <input
-                type="password"
-                name="newPassword"
-                required
-                autoComplete="new-password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="New Strong Password"
-                className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
-              />
-              <input
-                type="password"
-                name="confirmNewPassword"
-                required
-                autoComplete="new-password"
-                value={confirmNewPassword}
-                onChange={(e) => setConfirmNewPassword(e.target.value)}
-                placeholder="Confirm New Password"
-                className="rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
-              />
-              <div className="md:col-span-3 flex items-center justify-between gap-3 pt-1">
+            {!hasPassword && (
+              <div className="rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-xs text-teal-900">
+                No password is set on this account yet (e.g., Google sign-in). You can set a password directly below without entering a current password.
+              </div>
+            )}
+
+            <form
+              onSubmit={handleChangePassword}
+              className={`grid grid-cols-1 gap-3 ${hasPassword ? 'md:grid-cols-3' : 'md:grid-cols-2'}`}
+            >
+              {hasPassword && (
+                <div>
+                  <label htmlFor="settings-current-pw" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Current Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="settings-current-pw"
+                      type={showCurrentPw ? 'text' : 'password'}
+                      name="currentPassword"
+                      required
+                      autoComplete="current-password"
+                      value={currentPassword}
+                      onChange={(e) => {
+                        setCurrentPassword(e.target.value);
+                        setPwError(null);
+                      }}
+                      placeholder="Enter current password"
+                      className="w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-10 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCurrentPw((prev) => !prev)}
+                      aria-label={showCurrentPw ? 'Hide current password' : 'Show current password'}
+                      aria-pressed={showCurrentPw}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#0D9488]/40 cursor-pointer"
+                    >
+                      {showCurrentPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="settings-new-pw" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  New Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="settings-new-pw"
+                    type={showNewPw ? 'text' : 'password'}
+                    name="newPassword"
+                    required
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => {
+                      setNewPassword(e.target.value);
+                      setPwError(null);
+                    }}
+                    placeholder="New strong password"
+                    className="w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-10 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPw((prev) => !prev)}
+                    aria-label={showNewPw ? 'Hide new password' : 'Show new password'}
+                    aria-pressed={showNewPw}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#0D9488]/40 cursor-pointer"
+                  >
+                    {showNewPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="settings-confirm-pw" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Confirm New Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="settings-confirm-pw"
+                    type={showConfirmNewPw ? 'text' : 'password'}
+                    name="confirmNewPassword"
+                    required
+                    autoComplete="new-password"
+                    value={confirmNewPassword}
+                    onChange={(e) => {
+                      setConfirmNewPassword(e.target.value);
+                      setPwError(null);
+                    }}
+                    placeholder="Confirm new password"
+                    className={`w-full rounded-xl border bg-white pl-3.5 pr-10 py-2.5 text-sm focus:outline-none ${
+                      confirmNewPassword && confirmNewPassword !== newPassword
+                        ? 'border-red-300 focus:border-red-400'
+                        : 'border-slate-300 focus:border-[#0D9488]'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmNewPw((prev) => !prev)}
+                    aria-label={showConfirmNewPw ? 'Hide confirm password' : 'Show confirm password'}
+                    aria-pressed={showConfirmNewPw}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-500 hover:text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#0D9488]/40 cursor-pointer"
+                  >
+                    {showConfirmNewPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className={`${hasPassword ? 'md:col-span-3' : 'md:col-span-2'} flex flex-wrap items-center justify-between gap-3 pt-1`}>
                 <span className="text-[11px] text-slate-500">
-                  {validatePasswordPolicy(newPassword).valid
-                    ? 'Password meets all security requirements.'
-                    : 'Include uppercase, lowercase, number, and symbol (min 8 chars).'}
+                  {hasPassword && currentPassword && newPassword && newPassword === currentPassword ? (
+                    <span className="font-medium text-red-600">You cannot reuse a previously used password.</span>
+                  ) : confirmNewPassword && confirmNewPassword !== newPassword ? (
+                    <span className="font-medium text-red-600">New password and confirm password do not match.</span>
+                  ) : validatePasswordPolicy(newPassword).valid ? (
+                    'Password meets all security requirements. Previously used passwords cannot be reused.'
+                  ) : (
+                    'Include uppercase, lowercase, number, and symbol (min 8 chars). Previously used passwords are blocked.'
+                  )}
                 </span>
                 <button
                   type="submit"
-                  disabled={changingPw || !validatePasswordPolicy(newPassword).valid || newPassword !== confirmNewPassword}
+                  disabled={
+                    changingPw ||
+                    (hasPassword && !currentPassword) ||
+                    !validatePasswordPolicy(newPassword).valid ||
+                    newPassword !== confirmNewPassword ||
+                    (hasPassword && Boolean(currentPassword) && newPassword === currentPassword)
+                  }
                   className="rounded-xl bg-[#0D9488] px-5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer shrink-0"
                 >
-                  {changingPw ? 'Updating…' : 'Change Password'}
+                  {changingPw ? 'Updating…' : hasPassword ? 'Change Password' : 'Set Password'}
                 </button>
               </div>
             </form>

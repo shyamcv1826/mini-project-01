@@ -43,17 +43,184 @@ export function normalizeEmail(email: string): string {
   return String(email || '').trim().toLowerCase();
 }
 
-export function validateEmail(email: string): { valid: boolean; normalized: string; error?: string } {
-  const normalized = normalizeEmail(email);
-  if (!normalized) {
-    return { valid: false, normalized, error: 'Email address is required.' };
+export const EMAIL_UPPERCASE_ERROR = 'Gmail/email addresses must be in lowercase (no capital letters).';
+
+export interface EmailValidationResult {
+  valid: boolean;
+  normalized: string;
+  code?: 'INVALID_EMAIL_CASE' | 'INVALID_EMAIL_FORMAT';
+  error?: string;
+}
+
+export function validateEmail(email: string): EmailValidationResult {
+  const raw = typeof email === 'string' ? email : String(email || '');
+  const trimmed = raw.trim();
+  const normalized = trimmed.toLowerCase();
+
+  if (!trimmed) {
+    return { valid: false, normalized, code: 'INVALID_EMAIL_FORMAT', error: 'Email address is required.' };
   }
-  // Allows local parts starting with digits (e.g. 123user@example.com)
-  const emailRegex = /^[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
-  if (!emailRegex.test(normalized) || normalized.length > 254 || normalized.includes('..')) {
-    return { valid: false, normalized, error: 'Please enter a valid email address.' };
+  if (/[A-Z]/.test(trimmed)) {
+    return {
+      valid: false,
+      normalized,
+      code: 'INVALID_EMAIL_CASE',
+      error: EMAIL_UPPERCASE_ERROR,
+    };
   }
+  if (/\s/.test(trimmed)) {
+    return {
+      valid: false,
+      normalized,
+      code: 'INVALID_EMAIL_FORMAT',
+      error: 'Email address cannot contain spaces.',
+    };
+  }
+  if (trimmed.length > 254) {
+    return {
+      valid: false,
+      normalized,
+      code: 'INVALID_EMAIL_FORMAT',
+      error: 'Email address is too long.',
+    };
+  }
+
+  const parts = trimmed.split('@');
+  if (parts.length !== 2) {
+    return {
+      valid: false,
+      normalized,
+      code: 'INVALID_EMAIL_FORMAT',
+      error: 'Please enter a valid email address.',
+    };
+  }
+
+  const [local, domain] = parts;
+  if (!local || !domain) {
+    return {
+      valid: false,
+      normalized,
+      code: 'INVALID_EMAIL_FORMAT',
+      error: 'Please enter a valid email address.',
+    };
+  }
+
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+    return {
+      valid: false,
+      normalized,
+      code: 'INVALID_EMAIL_FORMAT',
+      error: 'Email cannot start/end with a dot or contain consecutive dots (..).',
+    };
+  }
+
+  const isGmailDomain = domain === 'gmail.com' || domain === 'googlemail.com';
+  if (isGmailDomain) {
+    if (local.length < 6 || local.length > 30) {
+      return {
+        valid: false,
+        normalized,
+        code: 'INVALID_EMAIL_FORMAT',
+        error: 'Gmail usernames must be 6–30 characters long.',
+      };
+    }
+    if (!/^[a-z0-9.]+$/.test(local)) {
+      return {
+        valid: false,
+        normalized,
+        code: 'INVALID_EMAIL_FORMAT',
+        error: 'Gmail addresses may only contain lowercase letters, numbers, and single dots.',
+      };
+    }
+    return { valid: true, normalized };
+  }
+
+  // Non-Gmail domain: still strictly lowercase, no consecutive/edge dots, valid domain labels
+  const localOk = local.length >= 1 && local.length <= 64 && /^[a-z0-9][a-z0-9._%+-]*[a-z0-9]$|^[a-z0-9]$/.test(local);
+  const domainOk = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(domain);
+  if (!localOk || !domainOk || domain.includes('..')) {
+    return {
+      valid: false,
+      normalized,
+      code: 'INVALID_EMAIL_FORMAT',
+      error: 'Please enter a valid email address.',
+    };
+  }
+
   return { valid: true, normalized };
+}
+
+export interface LoginIdentifierResult {
+  valid: boolean;
+  kind: 'email' | 'phone' | 'username' | 'invalid';
+  normalized: string;
+  phoneE164?: string;
+  phoneDigits?: string;
+  code?: 'INVALID_EMAIL_CASE' | 'INVALID_IDENTIFIER';
+  error?: string;
+}
+
+export function validateLoginIdentifier(rawIdentifier: string): LoginIdentifierResult {
+  const trimmed = String(rawIdentifier || '').trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      kind: 'invalid',
+      normalized: '',
+      code: 'INVALID_IDENTIFIER',
+      error: 'Please enter your email, 10-digit mobile number, or username.',
+    };
+  }
+
+  // Email path (must pass strict lowercase email rules)
+  if (trimmed.includes('@')) {
+    const emailCheck = validateEmail(trimmed);
+    if (!emailCheck.valid) {
+      return {
+        valid: false,
+        kind: 'invalid',
+        normalized: emailCheck.normalized,
+        code: emailCheck.code === 'INVALID_EMAIL_CASE' ? 'INVALID_EMAIL_CASE' : 'INVALID_IDENTIFIER',
+        error: emailCheck.error,
+      };
+    }
+    return { valid: true, kind: 'email', normalized: emailCheck.normalized };
+  }
+
+  // Indian mobile path (only digits / formatting / optional +91 or 91 prefix)
+  if (/^[+\d\s\-().]+$/.test(trimmed)) {
+    const parsed = normalizePhoneInput(trimmed, '+91');
+    const digits = parsed.digits;
+    if (/^[6-9]\d{9}$/.test(digits)) {
+      return {
+        valid: true,
+        kind: 'phone',
+        normalized: `${parsed.countryCode}${digits}`,
+        phoneE164: `${parsed.countryCode}${digits}`,
+        phoneDigits: digits,
+      };
+    }
+    return {
+      valid: false,
+      kind: 'invalid',
+      normalized: digits,
+      code: 'INVALID_IDENTIFIER',
+      error: 'Please enter a valid 10-digit Indian mobile number starting with 6–9.',
+    };
+  }
+
+  // Username path (starts with a letter)
+  if (/^[A-Za-z][A-Za-z0-9._-]{2,29}$/.test(trimmed)) {
+    return { valid: true, kind: 'username', normalized: trimmed.toLowerCase() };
+  }
+
+  return {
+    valid: false,
+    kind: 'invalid',
+    normalized: trimmed,
+    code: 'INVALID_IDENTIFIER',
+    error: 'Enter a valid lowercase email, 10-digit Indian mobile number, or username.',
+  };
 }
 
 export function normalizeUsername(username: string): string {

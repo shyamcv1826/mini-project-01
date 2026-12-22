@@ -28,6 +28,7 @@ export interface AppUser {
   role: UserRole;
   status?: 'ACTIVE' | 'SUSPENDED';
   emailVerified?: boolean;
+  hasPassword?: boolean;
   avatarUrl: string | null;
   patientProfile?: PatientProfile | null;
 }
@@ -50,8 +51,8 @@ export interface Medicine {
   maxDailyDoses: number | null;
   notes: string | null;
   price?: number;
-  stockQuantity?: number;
-  lowStockThreshold?: number;
+  stockQuantity?: number | null;
+  lowStockThreshold?: number | null;
   expiryDate?: string | null;
 }
 
@@ -64,6 +65,8 @@ export interface Prescription {
   fileMimeType: string;
   fileSize: number;
   fileDataUrl: string;
+  fileUrl?: string | null;
+  ocrText?: string | null;
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   doctorNotes: string | null;
   issuedSummary: string | null;
@@ -126,6 +129,11 @@ export interface OrderRedirectLog {
   pharmacyPartner: string;
   redirectUrl: string;
   clickedAt: string;
+  orderCode?: string | null;
+  orderStatus?: OrderStatus | null;
+  orderNotes?: string | null;
+  unitPrice?: number | null;
+  totalAmount?: number | null;
 }
 
 export interface SavedMedicineSearch {

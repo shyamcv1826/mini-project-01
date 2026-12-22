@@ -14,6 +14,7 @@ import {
   orderRedirectLogs,
   orders,
   otpChallenges,
+  passwordHistory,
   passwordResetTokens,
   patientProfiles,
   prescriptions,
@@ -45,6 +46,7 @@ import {
   validateAge,
   validateEmail as validateEmailStrict,
   validateFullPhoneString,
+  validateLoginIdentifier,
   validatePasswordPolicy,
   validateUsername,
 } from './src/lib/validation.ts';
@@ -54,6 +56,7 @@ import {
   requireRole,
   type AuthRequest,
 } from './src/middleware/auth.ts';
+import { verifySessionToken } from './src/lib/session.ts';
 
 const PORT = Number(process.env['PORT'] || 3000);
 const isProduction = process.env['NODE_ENV'] === 'production';
@@ -68,6 +71,80 @@ function parseImageDataUrl(dataUrl: string): { mimeType: string; base64: string 
   if (!match) return null;
   const rawMime = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
   return { mimeType: rawMime, base64: match[2] };
+}
+
+// Persistent disk storage directory for uploaded prescription files (served via auth-gated endpoint)
+const RX_UPLOAD_DIR = path.resolve(process.cwd(), 'uploads', 'prescriptions');
+try {
+  fs.mkdirSync(RX_UPLOAD_DIR, { recursive: true });
+} catch {
+  // Ignore if filesystem is read-only; PostgreSQL fileDataUrl remains primary fallback
+}
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'application/pdf': 'pdf',
+};
+
+function savePrescriptionToDisk(rxId: number, mimeType: string, dataUrl: string): string | null {
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx === -1) return null;
+    const base64 = dataUrl.slice(commaIdx + 1);
+    const buffer = Buffer.from(base64, 'base64');
+    if (buffer.length === 0) return null;
+    const ext = MIME_TO_EXT[mimeType] || 'bin';
+    const filePath = path.join(RX_UPLOAD_DIR, `rx-${rxId}.${ext}`);
+    fs.writeFileSync(filePath, buffer);
+    return `/api/prescriptions/${rxId}/file`;
+  } catch (err) {
+    console.warn('Prescription disk save skipped (stored in DB):', err);
+    return null;
+  }
+}
+
+function removePrescriptionFromDisk(rxId: number): void {
+  try {
+    for (const ext of ['jpg', 'png', 'webp', 'pdf', 'bin']) {
+      const candidate = path.join(RX_UPLOAD_DIR, `rx-${rxId}.${ext}`);
+      if (fs.existsSync(candidate)) fs.unlinkSync(candidate);
+    }
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+// Lightweight SSE broadcast hub for live Admin <-> Patient propagation
+type SyncEventType = 'medicine_updated' | 'order_updated' | 'prescription_updated' | 'customer_updated';
+interface SseClient {
+  id: string;
+  userId: number;
+  role: string;
+  res: express.Response;
+}
+const sseClients = new Map<string, SseClient>();
+
+function emitSyncEvent(
+  type: SyncEventType,
+  payload: { entityId?: number | string | null; patientId?: number | null; status?: string } = {},
+): void {
+  const message = `data: ${JSON.stringify({ type, ...payload, ts: Date.now() })}\n\n`;
+  for (const client of sseClients.values()) {
+    const isAdmin = client.role === 'ADMIN';
+    const isRelevant =
+      isAdmin ||
+      type === 'medicine_updated' ||
+      (payload.patientId && client.userId === payload.patientId);
+    if (!isRelevant) continue;
+    try {
+      client.res.write(message);
+    } catch {
+      sseClients.delete(client.id);
+    }
+  }
 }
 
 let seedPromise: Promise<void> | null = null;
@@ -148,19 +225,22 @@ async function ensureSeeded(): Promise<void> {
           }
         }
 
-        // Backfill inventory pricing/stock/expiry for medicines missing expiryDate
-        const medsMissingMeta = await withDbRetry(() =>
-          db
-            .select({
-              id: medicines.id,
-              name: medicines.name,
-              dosageForm: medicines.dosageForm,
-              isRxRequired: medicines.isRxRequired,
-              expiryDate: medicines.expiryDate,
-            })
-            .from(medicines)
-            .where(isNull(medicines.expiryDate)),
-        );
+        // Backfill inventory pricing/stock/expiry only for built-in seeded medicines missing expiryDate
+        const seedNameSet = new Set(SEED_MEDICINES.map((sm) => sm.name.trim().toLowerCase()));
+        const medsMissingMeta = (
+          await withDbRetry(() =>
+            db
+              .select({
+                id: medicines.id,
+                name: medicines.name,
+                dosageForm: medicines.dosageForm,
+                isRxRequired: medicines.isRxRequired,
+                expiryDate: medicines.expiryDate,
+              })
+              .from(medicines)
+              .where(isNull(medicines.expiryDate)),
+          )
+        ).filter((m) => seedNameSet.has(m.name.trim().toLowerCase()));
         for (let i = 0; i < medsMissingMeta.length; i++) {
           const m = medsMissingMeta[i];
           const basePrice = m.dosageForm === 'Inhaler' ? 360 : m.dosageForm === 'Syrup' ? 145 : m.dosageForm === 'Drops' ? 115 : m.isRxRequired ? 185 : 65;
@@ -188,6 +268,45 @@ async function ensureSeeded(): Promise<void> {
   return seedPromise;
 }
 
+const PASSWORD_REUSED_ERROR = 'You cannot reuse a previously used password.';
+
+async function isPasswordReused(
+  txOrDb: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0],
+  userId: number,
+  candidatePassword: string,
+  currentPasswordHash: string | null | undefined,
+): Promise<boolean> {
+  if (currentPasswordHash && verifySecret(candidatePassword, currentPasswordHash)) {
+    return true;
+  }
+  const historyRows = await txOrDb
+    .select({ passwordHash: passwordHistory.passwordHash })
+    .from(passwordHistory)
+    .where(eq(passwordHistory.userId, userId));
+  for (const row of historyRows) {
+    if (row.passwordHash && verifySecret(candidatePassword, row.passwordHash)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function ensureHashInPasswordHistory(
+  txOrDb: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0],
+  userId: number,
+  hash: string | null | undefined,
+): Promise<void> {
+  if (!hash) return;
+  const existing = await txOrDb
+    .select({ id: passwordHistory.id })
+    .from(passwordHistory)
+    .where(and(eq(passwordHistory.userId, userId), eq(passwordHistory.passwordHash, hash)))
+    .limit(1);
+  if (existing.length === 0) {
+    await txOrDb.insert(passwordHistory).values({ userId, passwordHash: hash });
+  }
+}
+
 async function fetchFullUser(userId: number) {
   const [userRow] = await withDbRetry(() =>
     db
@@ -201,6 +320,7 @@ async function fetchFullUser(userId: number) {
         role: users.role,
         status: users.status,
         emailVerified: users.emailVerified,
+        passwordHash: users.passwordHash,
         avatarUrl: users.avatarUrl,
       })
       .from(users)
@@ -225,9 +345,11 @@ async function fetchFullUser(userId: number) {
       .limit(1),
   );
 
+  const { passwordHash, ...safeUser } = userRow;
   const normalizedRole = userRow.role === 'ADMIN' ? ('ADMIN' as const) : ('PATIENT' as const);
   return {
-    ...userRow,
+    ...safeUser,
+    hasPassword: Boolean(passwordHash),
     role: normalizedRole,
     patientProfile: patientProfile ?? null,
   };
@@ -278,9 +400,13 @@ async function logAdminAction(
 
 interface ResendDispatchResult {
   ok: boolean;
-  reason?: 'not_configured' | 'api_error' | 'network_error';
+  reason?: 'not_configured' | 'sandbox_restricted' | 'api_error' | 'network_error';
   status?: number;
   errorMessage?: string;
+}
+
+function isResendSandboxRecipientError(status: number, message?: string): boolean {
+  return status === 403 && /only send testing emails to your own email address/i.test(message || '');
 }
 
 function escapeHtml(value: string): string {
@@ -299,16 +425,80 @@ function maskEmailForLog(email: string): string {
   return `${visible}***@${domain}`;
 }
 
+const RESEND_FALLBACK_FROM = 'MediBridge <onboarding@resend.dev>';
+
+const UNVERIFIABLE_SENDER_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'yahoo.co.in',
+  'yahoo.co.uk',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'msn.com',
+  'icloud.com',
+  'me.com',
+  'aol.com',
+  'proton.me',
+  'protonmail.com',
+  'rediffmail.com',
+  'zoho.com',
+]);
+
+function extractEmailAddress(value: string): string {
+  const angleMatch = value.match(/<([^<>@\s]+@[^<>@\s]+)>/);
+  if (angleMatch) return angleMatch[1].trim().toLowerCase();
+  const bareMatch = value.trim().match(/^([^<>\s]+@[^<>\s]+)$/);
+  return bareMatch ? bareMatch[1].toLowerCase() : '';
+}
+
+function getEmailDomain(address: string): string {
+  const atIndex = address.lastIndexOf('@');
+  return atIndex >= 0 ? address.slice(atIndex + 1).toLowerCase() : '';
+}
+
+async function postResendEmail(
+  apiKey: string,
+  payload: { from: string; to: string[]; subject: string; html: string; reply_to?: string },
+): Promise<{ ok: boolean; status: number; id?: string; errorMessage?: string }> {
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  const rawText = await res.text();
+  let parsed: { id?: string; message?: string; name?: string } | null = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!res.ok) {
+    const safeErr =
+      parsed?.message || parsed?.name || rawText.slice(0, 200) || `HTTP ${res.status}`;
+    return { ok: false, status: res.status, errorMessage: safeErr };
+  }
+
+  return { ok: true, status: res.status, id: parsed?.id };
+}
+
 async function sendEmailViaResend(
   to: string,
   subject: string,
   html: string,
 ): Promise<ResendDispatchResult> {
   const apiKey = process.env['RESEND_API_KEY']?.trim();
-  const from =
-    process.env['RESEND_FROM_EMAIL']?.trim() ||
-    process.env['EMAIL_FROM']?.trim() ||
-    'MediBridge <onboarding@resend.dev>';
+  const configuredFrom =
+    process.env['RESEND_FROM_EMAIL']?.trim() || process.env['EMAIL_FROM']?.trim() || '';
 
   if (!apiKey) {
     console.warn(
@@ -317,49 +507,116 @@ async function sendEmailViaResend(
     return { ok: false, reason: 'not_configured' };
   }
 
+  const configuredAddress = configuredFrom ? extractEmailAddress(configuredFrom) : '';
+  const configuredDomain = configuredAddress ? getEmailDomain(configuredAddress) : '';
+  const isConsumerDomain = Boolean(
+    configuredDomain && UNVERIFIABLE_SENDER_DOMAINS.has(configuredDomain),
+  );
+
+  let effectiveFrom = configuredFrom || RESEND_FALLBACK_FROM;
+  let replyTo: string | undefined;
+
+  if (configuredFrom && (!configuredAddress || isConsumerDomain)) {
+    console.info(
+      `[Resend] Configured sender uses unverifiable domain ("${configuredDomain || 'invalid'}"); using "${RESEND_FALLBACK_FROM}"${configuredAddress ? ` with reply_to="${maskEmailForLog(configuredAddress)}"` : ''}. Verify a custom domain at https://resend.com/domains to send from your own address.`,
+    );
+    effectiveFrom = RESEND_FALLBACK_FROM;
+    if (configuredAddress) replyTo = configuredAddress;
+  }
+
   try {
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ from, to: [to], subject, html }),
-      signal: AbortSignal.timeout(10_000),
+    const firstAttempt = await postResendEmail(apiKey, {
+      from: effectiveFrom,
+      to: [to],
+      subject,
+      html,
+      ...(replyTo ? { reply_to: replyTo } : {}),
     });
 
-    const rawText = await res.text();
-    let parsed: { id?: string; message?: string; name?: string } | null = null;
-    if (rawText) {
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        parsed = null;
-      }
+    if (firstAttempt.ok) {
+      console.info(
+        `[Resend] Email dispatched (id=${firstAttempt.id || 'unknown'}, from="${effectiveFrom}", to="${maskEmailForLog(to)}")`,
+      );
+      return { ok: true };
     }
 
-    if (!res.ok) {
-      const safeErr =
-        parsed?.message || parsed?.name || rawText.slice(0, 200) || `HTTP ${res.status}`;
+    const isUnverifiedDomainError =
+      firstAttempt.status === 403 &&
+      /domain.*not verified/i.test(firstAttempt.errorMessage || '');
+
+    if (isUnverifiedDomainError && effectiveFrom !== RESEND_FALLBACK_FROM) {
+      console.warn(
+        `[Resend] Custom sender domain not verified (status=403); retrying with "${RESEND_FALLBACK_FROM}"${configuredAddress ? ` and reply_to="${maskEmailForLog(configuredAddress)}"` : ''}.`,
+      );
+      const retryAttempt = await postResendEmail(apiKey, {
+        from: RESEND_FALLBACK_FROM,
+        to: [to],
+        subject,
+        html,
+        ...(configuredAddress ? { reply_to: configuredAddress } : {}),
+      });
+
+      if (retryAttempt.ok) {
+        console.info(
+          `[Resend] Email dispatched via fallback sender (id=${retryAttempt.id || 'unknown'}, from="${RESEND_FALLBACK_FROM}", to="${maskEmailForLog(to)}")`,
+        );
+        return { ok: true };
+      }
+
+      if (isResendSandboxRecipientError(retryAttempt.status, retryAttempt.errorMessage)) {
+        console.warn(
+          `[Resend] Testing mode restriction (to="${maskEmailForLog(to)}"): ${retryAttempt.errorMessage}`,
+        );
+        return {
+          ok: false,
+          reason: 'sandbox_restricted',
+          status: retryAttempt.status,
+          errorMessage: retryAttempt.errorMessage,
+        };
+      }
+
       console.error(
-        `[Resend] Email dispatch failed (status=${res.status}, from="${from}", to="${maskEmailForLog(to)}"): ${safeErr}`,
+        `[Resend] Fallback sender dispatch failed (status=${retryAttempt.status}, from="${RESEND_FALLBACK_FROM}", to="${maskEmailForLog(to)}"): ${retryAttempt.errorMessage}`,
       );
       return {
         ok: false,
         reason: 'api_error',
-        status: res.status,
-        errorMessage: safeErr,
+        status: retryAttempt.status,
+        errorMessage: retryAttempt.errorMessage,
       };
     }
 
-    console.info(
-      `[Resend] Email dispatched (id=${parsed?.id || 'unknown'}, from="${from}", to="${maskEmailForLog(to)}")`,
+    if (isResendSandboxRecipientError(firstAttempt.status, firstAttempt.errorMessage)) {
+      console.warn(
+        `[Resend] Testing mode restriction (to="${maskEmailForLog(to)}"): ${firstAttempt.errorMessage}`,
+      );
+      return {
+        ok: false,
+        reason: 'sandbox_restricted',
+        status: firstAttempt.status,
+        errorMessage: firstAttempt.errorMessage,
+      };
+    }
+
+    const displayFrom =
+      effectiveFrom === RESEND_FALLBACK_FROM
+        ? RESEND_FALLBACK_FROM
+        : configuredAddress
+          ? maskEmailForLog(configuredAddress)
+          : effectiveFrom;
+    console.error(
+      `[Resend] Email dispatch failed (status=${firstAttempt.status}, from="${displayFrom}", to="${maskEmailForLog(to)}"): ${firstAttempt.errorMessage}`,
     );
-    return { ok: true };
+    return {
+      ok: false,
+      reason: 'api_error',
+      status: firstAttempt.status,
+      errorMessage: firstAttempt.errorMessage,
+    };
   } catch (err) {
     const safeMessage = err instanceof Error ? err.message : 'Unknown network error';
     console.error(
-      `[Resend] Network error dispatching email (from="${from}", to="${maskEmailForLog(to)}"): ${safeMessage}`,
+      `[Resend] Network error dispatching email (from="${effectiveFrom}", to="${maskEmailForLog(to)}"): ${safeMessage}`,
     );
     return { ok: false, reason: 'network_error', errorMessage: safeMessage };
   }
@@ -675,6 +932,42 @@ async function startServer() {
   // Dedicated patient-only app: catalog & saved searches endpoints below
 
   // Public symptom & medicine catalog search
+  // Real-time Server-Sent Events stream for Admin <-> Patient updates
+  app.get('/api/events', (req, res) => {
+    const qToken = typeof req.query['token'] === 'string' ? req.query['token'].trim() : '';
+    const authHeader = req.headers.authorization;
+    const hToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const rawToken = qToken || hToken;
+    const session = rawToken ? verifySessionToken(rawToken) : null;
+    if (!session) {
+      res.status(401).json({ error: 'Unauthorized: Valid session token required for event stream.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const clientId = crypto.randomUUID();
+    sseClients.set(clientId, { id: clientId, userId: session.userId, role: session.role, res });
+    res.write(`data: ${JSON.stringify({ type: 'connected', ts: Date.now() })}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+        sseClients.delete(clientId);
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(clientId);
+    });
+  });
+
   app.get('/api/medicines', async (req, res) => {
     try {
       await ensureSeeded();
@@ -725,8 +1018,8 @@ async function startServer() {
     }
   });
 
-  // Register via Email/Password with strict validation + unique username + email verification token
-  app.post('/api/auth/register', async (req, res) => {
+  // Register via Email/Password with strict lowercase email + unique username + email verification token
+  const handleRegister = async (req: express.Request, res: express.Response) => {
     try {
       await ensureSeeded();
       const body = req.body ?? {};
@@ -740,19 +1033,19 @@ async function startServer() {
       const ageCheck = validateAge(body.age);
 
       if (!name || name.length < 2) {
-        res.status(400).json({ error: 'Please enter your full name.' });
+        res.status(400).json({ error: 'Please enter your full name.', field: 'name' });
         return;
       }
       if (!usernameCheck.valid) {
-        res.status(400).json({ error: usernameCheck.error });
+        res.status(400).json({ error: usernameCheck.error, field: 'username' });
         return;
       }
       if (!emailCheck.valid) {
-        res.status(400).json({ error: emailCheck.error });
+        res.status(400).json({ error: emailCheck.error, code: emailCheck.code, field: 'email' });
         return;
       }
       if (!passwordCheck.valid) {
-        res.status(400).json({ error: passwordCheck.error });
+        res.status(400).json({ error: passwordCheck.error, field: 'password' });
         return;
       }
       if (!ageCheck.valid) {
@@ -794,14 +1087,20 @@ async function startServer() {
         normalizedEmergency = emergencyCheck.e164;
       }
 
-      const existingEmail = await db
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.email, emailCheck.normalized))
-        .limit(1);
+      const existingEmail = await withDbRetry(() =>
+        db
+          .select({ id: users.id })
+          .from(users)
+          .where(sql`lower(${users.email}) = ${emailCheck.normalized}`)
+          .limit(1),
+      );
 
       if (existingEmail.length > 0) {
-        res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+        res.status(409).json({
+          error: 'An account with this email already exists. Please sign in.',
+          code: 'EMAIL_EXISTS',
+          field: 'email',
+        });
         return;
       }
 
@@ -844,6 +1143,7 @@ async function startServer() {
             emailVerificationExpiresAt: verifyExpiresAt,
           })
           .returning({ id: users.id, uid: users.uid, email: users.email, role: users.role });
+        await tx.insert(passwordHistory).values({ userId: inserted.id, passwordHash });
         return inserted;
       });
 
@@ -882,38 +1182,64 @@ async function startServer() {
       });
     } catch (error) {
       if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
-        res.status(409).json({ error: 'Username already taken' });
+        res.status(409).json({ error: 'Username already taken', field: 'username' });
+        return;
+      }
+      const pgCode = (error as { code?: string; cause?: { code?: string } })?.code ||
+        (error as { cause?: { code?: string } })?.cause?.code;
+      if (pgCode === '23505') {
+        res.status(409).json({
+          error: 'An account with this email already exists. Please sign in.',
+          code: 'EMAIL_EXISTS',
+          field: 'email',
+        });
         return;
       }
       console.error('Registration failed:', error);
       res.status(500).json({ error: 'Registration failed. Please try again.' });
     }
-  });
+  };
+  app.post('/api/auth/register', handleRegister);
+  app.post('/api/auth/signup', handleRegister);
 
-  // Login via Email or Username + Password (consistent normalization & scrypt verification)
+  // Login via lowercase Email, 10-digit Indian Mobile, or Username + Password
   app.post('/api/auth/login', async (req, res) => {
     try {
       await ensureSeeded();
-      const rawIdentifier = String(req.body?.identifier ?? req.body?.email ?? '').trim().toLowerCase();
+      const rawIdentifierInput = String(req.body?.identifier ?? req.body?.email ?? '');
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-      if (!rawIdentifier || !password) {
-        res.status(400).json({ error: 'Email/username and password are required.' });
+      if (!rawIdentifierInput.trim() || !password) {
+        res.status(400).json({ error: 'Email, mobile number, or username and password are required.' });
         return;
       }
 
-      const [userRow] = await db
-        .select()
-        .from(users)
-        .where(
-          rawIdentifier.includes('@')
-            ? eq(users.email, rawIdentifier)
-            : or(eq(users.usernameLower, rawIdentifier), eq(users.email, rawIdentifier)),
-        )
-        .limit(1);
+      const idCheck = validateLoginIdentifier(rawIdentifierInput);
+      if (!idCheck.valid) {
+        res.status(400).json({
+          error: idCheck.error,
+          code: idCheck.code,
+          field: idCheck.code === 'INVALID_EMAIL_CASE' ? 'email' : 'identifier',
+        });
+        return;
+      }
+
+      const [userRow] = await withDbRetry(() =>
+        db
+          .select()
+          .from(users)
+          .where(
+            idCheck.kind === 'email'
+              ? sql`lower(${users.email}) = ${idCheck.normalized}`
+              : idCheck.kind === 'phone'
+                ? or(eq(users.phone, idCheck.phoneE164!), eq(users.phone, idCheck.phoneDigits!))
+                : or(eq(users.usernameLower, idCheck.normalized), sql`lower(${users.email}) = ${idCheck.normalized}`),
+          )
+          .limit(1),
+      );
 
       if (!userRow || !userRow.passwordHash || !verifySecret(password, userRow.passwordHash)) {
-        res.status(401).json({ error: 'Invalid email/username or password.' });
+        res.status(401).json({ error: 'Invalid email, mobile number, username, or password.' });
         return;
       }
 
@@ -1010,7 +1336,9 @@ async function startServer() {
           ? 'Verification link sent to your email address.'
           : emailResult.reason === 'not_configured'
             ? 'Email delivery is not configured here. Use the verification link below to verify your email now.'
-            : 'Email delivery failed (check server logs for details). Use the verification link below to verify your email now.',
+            : emailResult.reason === 'sandbox_restricted'
+              ? 'Resend is in testing mode (only sends to your verified Resend account email until a domain is verified at resend.com/domains). Use the verification link below now.'
+              : 'Email delivery failed (check server logs for details). Use the verification link below to verify your email now.',
       });
     } catch (error) {
       console.error('Resend verification failed:', error);
@@ -1475,8 +1803,8 @@ async function startServer() {
     }
   });
 
-  // Update patient profile (username uniqueness, phone validation, age max 100, avatar)
-  app.patch('/api/patient/profile', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
+  // Update patient profile (username uniqueness, lowercase email rule, phone validation, age max 100, avatar)
+  const handleProfileUpdate = async (req: AuthRequest, res: express.Response) => {
     try {
       const userId = req.auth!.userId!;
       const body = req.body ?? {};
@@ -1531,6 +1859,29 @@ async function startServer() {
           return;
         }
         userUpdate.name = trimmedName.slice(0, 100);
+      }
+      if (body.email !== undefined && body.email !== null && String(body.email).trim() !== '') {
+        const emailCheck = validateEmailStrict(String(body.email));
+        if (!emailCheck.valid) {
+          res.status(400).json({ error: emailCheck.error, code: emailCheck.code, field: 'email' });
+          return;
+        }
+        const dupEmail = await withDbRetry(() =>
+          db
+            .select({ id: users.id })
+            .from(users)
+            .where(and(sql`lower(${users.email}) = ${emailCheck.normalized}`, ne(users.id, userId)))
+            .limit(1),
+        );
+        if (dupEmail.length > 0) {
+          res.status(409).json({
+            error: 'An account with this email already exists.',
+            code: 'EMAIL_EXISTS',
+            field: 'email',
+          });
+          return;
+        }
+        userUpdate.email = emailCheck.normalized;
       }
       if (body.username !== undefined && body.username !== null && String(body.username).trim() !== '') {
         const uCheck = validateUsername(body.username);
@@ -1621,20 +1972,32 @@ async function startServer() {
       res.json({ user: fullUser });
     } catch (error) {
       if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
-        res.status(409).json({ error: 'Username already taken' });
+        res.status(409).json({ error: 'Username already taken', field: 'username' });
+        return;
+      }
+      const pgCode = (error as { code?: string; cause?: { code?: string } })?.code ||
+        (error as { cause?: { code?: string } })?.cause?.code;
+      if (pgCode === '23505') {
+        res.status(409).json({
+          error: 'An account with this email already exists.',
+          code: 'EMAIL_EXISTS',
+          field: 'email',
+        });
         return;
       }
       console.error('Profile update failed:', error);
       res.status(500).json({ error: 'Unable to update profile.' });
     }
-  });
+  };
+  app.patch('/api/patient/profile', requireAuth, requireRegistered, requireRole('PATIENT'), handleProfileUpdate);
+  app.patch('/api/profile', requireAuth, requireRegistered, handleProfileUpdate);
 
   // Forgot Password: single-use expiring reset token stored hashed in password_reset_tokens
   app.post('/api/auth/forgot-password', async (req, res) => {
     try {
       const emailCheck = validateEmailStrict(req.body?.email);
       if (!emailCheck.valid) {
-        res.status(400).json({ error: emailCheck.error });
+        res.status(400).json({ error: emailCheck.error, code: emailCheck.code, field: 'email' });
         return;
       }
 
@@ -1687,7 +2050,9 @@ async function startServer() {
       const fallbackMessage =
         emailResult.reason === 'not_configured'
           ? 'Email delivery (RESEND_API_KEY) is not configured in this preview environment. Use the single-use reset link below (expires in 30 minutes).'
-          : 'Email delivery failed (check server logs for Resend error details). Use the single-use reset link below (expires in 30 minutes).';
+          : emailResult.reason === 'sandbox_restricted'
+            ? 'Resend is in testing mode and can only send emails to your verified Resend account email until you verify a domain at resend.com/domains. Use the single-use reset link below (expires in 30 minutes).'
+            : 'Email delivery failed (check server logs for Resend error details). Use the single-use reset link below (expires in 30 minutes).';
 
       res.json({
         sent: true,
@@ -1731,7 +2096,22 @@ async function startServer() {
           return { ok: false as const, error: 'This reset link has expired. Request a new link.' };
         }
 
+        const [targetUser] = await tx
+          .select({ id: users.id, passwordHash: users.passwordHash })
+          .from(users)
+          .where(eq(users.id, tokenRow.userId))
+          .limit(1);
+
+        if (!targetUser) return { ok: false as const, error: 'Account not found.', code: 'NOT_FOUND' as const };
+
+        const reused = await isPasswordReused(tx, tokenRow.userId, newPassword, targetUser.passwordHash);
+        if (reused) {
+          return { ok: false as const, error: PASSWORD_REUSED_ERROR, code: 'PASSWORD_REUSED' as const };
+        }
+
         const nextHash = hashSecret(newPassword);
+        await ensureHashInPasswordHistory(tx, tokenRow.userId, targetUser.passwordHash);
+        await tx.insert(passwordHistory).values({ userId: tokenRow.userId, passwordHash: nextHash });
         await tx
           .update(passwordResetTokens)
           .set({ usedAt: new Date() })
@@ -1744,7 +2124,7 @@ async function startServer() {
       });
 
       if (!outcome.ok) {
-        res.status(400).json({ error: outcome.error });
+        res.status(400).json({ error: outcome.error, code: outcome.code, field: outcome.code === 'PASSWORD_REUSED' ? 'newPassword' : undefined });
         return;
       }
 
@@ -1761,9 +2141,20 @@ async function startServer() {
       const userId = req.auth!.userId!;
       const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
       const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      const confirmPassword =
+        typeof req.body?.confirmPassword === 'string'
+          ? req.body.confirmPassword
+          : typeof req.body?.confirmNewPassword === 'string'
+            ? req.body.confirmNewPassword
+            : undefined;
+
       const pwCheck = validatePasswordPolicy(newPassword);
       if (!pwCheck.valid) {
-        res.status(400).json({ error: pwCheck.error });
+        res.status(400).json({ error: pwCheck.error, field: 'newPassword' });
+        return;
+      }
+      if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+        res.status(400).json({ error: 'New password and confirm password do not match.', field: 'confirmPassword' });
         return;
       }
 
@@ -1773,19 +2164,43 @@ async function startServer() {
         return;
       }
 
-      if (userRow.passwordHash) {
-        if (!currentPassword || !verifySecret(currentPassword, userRow.passwordHash)) {
-          res.status(401).json({ error: 'Current password is incorrect.' });
+      const hadPassword = Boolean(userRow.passwordHash);
+      if (hadPassword && userRow.passwordHash) {
+        if (!currentPassword) {
+          res.status(400).json({ error: 'Please enter your current password.', field: 'currentPassword' });
+          return;
+        }
+        if (!verifySecret(currentPassword, userRow.passwordHash)) {
+          res.status(401).json({ error: 'Current password is incorrect.', field: 'currentPassword' });
+          return;
+        }
+        if (newPassword === currentPassword) {
+          res.status(400).json({ error: PASSWORD_REUSED_ERROR, code: 'PASSWORD_REUSED', field: 'newPassword' });
           return;
         }
       }
 
-      await db
-        .update(users)
-        .set({ passwordHash: hashSecret(newPassword) })
-        .where(eq(users.id, userId));
+      const reused = await isPasswordReused(db, userId, newPassword, userRow.passwordHash);
+      if (reused) {
+        res.status(400).json({ error: PASSWORD_REUSED_ERROR, code: 'PASSWORD_REUSED', field: 'newPassword' });
+        return;
+      }
 
-      res.json({ changed: true, message: 'Password changed successfully.' });
+      const nextHash = hashSecret(newPassword);
+      await db.transaction(async (tx) => {
+        await ensureHashInPasswordHistory(tx, userId, userRow.passwordHash);
+        await tx.insert(passwordHistory).values({ userId, passwordHash: nextHash });
+        await tx
+          .update(users)
+          .set({ passwordHash: nextHash })
+          .where(eq(users.id, userId));
+      });
+
+      res.json({
+        changed: true,
+        hasPassword: true,
+        message: hadPassword ? 'Password changed successfully.' : 'Password set successfully.',
+      });
     } catch (error) {
       console.error('Change password failed:', error);
       res.status(500).json({ error: 'Unable to change password right now.' });
@@ -2272,33 +2687,76 @@ async function startServer() {
   app.get('/api/prescriptions', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
     try {
       const patientId = req.auth!.userId!;
-      const rows = await db
-        .select({
-          id: prescriptions.id,
-          patientId: prescriptions.patientId,
-          doctorId: prescriptions.doctorId,
-          medicineId: prescriptions.medicineId,
-          medicineNameSnapshot: prescriptions.medicineNameSnapshot,
-          fileName: prescriptions.fileName,
-          fileMimeType: prescriptions.fileMimeType,
-          fileSize: prescriptions.fileSize,
-          fileDataUrl: prescriptions.fileDataUrl,
-          status: prescriptions.status,
-          doctorNotes: prescriptions.doctorNotes,
-          issuedSummary: prescriptions.issuedSummary,
-          reviewedAt: prescriptions.reviewedAt,
-          createdAt: prescriptions.createdAt,
-          doctorName: users.name,
-        })
-        .from(prescriptions)
-        .leftJoin(users, eq(prescriptions.doctorId, users.id))
-        .where(eq(prescriptions.patientId, patientId))
-        .orderBy(desc(prescriptions.createdAt));
+      const rows = await withDbRetry(() =>
+        db
+          .select({
+            id: prescriptions.id,
+            patientId: prescriptions.patientId,
+            doctorId: prescriptions.doctorId,
+            medicineId: prescriptions.medicineId,
+            medicineNameSnapshot: prescriptions.medicineNameSnapshot,
+            fileName: prescriptions.fileName,
+            fileMimeType: prescriptions.fileMimeType,
+            fileSize: prescriptions.fileSize,
+            fileDataUrl: prescriptions.fileDataUrl,
+            fileUrl: prescriptions.fileUrl,
+            ocrText: prescriptions.ocrText,
+            status: prescriptions.status,
+            doctorNotes: prescriptions.doctorNotes,
+            issuedSummary: prescriptions.issuedSummary,
+            reviewedAt: prescriptions.reviewedAt,
+            createdAt: prescriptions.createdAt,
+            doctorName: users.name,
+          })
+          .from(prescriptions)
+          .leftJoin(users, eq(prescriptions.doctorId, users.id))
+          .where(eq(prescriptions.patientId, patientId))
+          .orderBy(desc(prescriptions.createdAt)),
+      );
 
       res.json({ prescriptions: rows });
     } catch (error) {
       console.error('Failed to fetch prescriptions:', error);
       res.status(500).json({ error: 'Unable to load prescriptions.' });
+    }
+  });
+
+  // Serve persisted prescription file (owner or ADMIN only)
+  app.get('/api/prescriptions/:id/file', requireAuth, requireRegistered, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params['id']);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid prescription ID.' });
+        return;
+      }
+      const [rx] = await withDbRetry(() =>
+        db.select().from(prescriptions).where(eq(prescriptions.id, id)).limit(1),
+      );
+      if (!rx) {
+        res.status(404).json({ error: 'Prescription not found.' });
+        return;
+      }
+      if (req.auth!.role !== 'ADMIN' && rx.patientId !== req.auth!.userId) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+      const ext = MIME_TO_EXT[rx.fileMimeType] || 'bin';
+      const diskPath = path.join(RX_UPLOAD_DIR, `rx-${rx.id}.${ext}`);
+      res.setHeader('Content-Type', rx.fileMimeType);
+      res.setHeader('Content-Disposition', `inline; filename="${rx.fileName.replace(/["\r\n]/g, '')}"`);
+      if (fs.existsSync(diskPath)) {
+        res.sendFile(diskPath);
+        return;
+      }
+      const commaIdx = rx.fileDataUrl.indexOf(',');
+      if (commaIdx !== -1) {
+        res.send(Buffer.from(rx.fileDataUrl.slice(commaIdx + 1), 'base64'));
+        return;
+      }
+      res.status(404).json({ error: 'Prescription file content missing.' });
+    } catch (error) {
+      console.error('Failed to serve prescription file:', error);
+      res.status(500).json({ error: 'Unable to load prescription file.' });
     }
   });
 
@@ -2328,16 +2786,19 @@ async function startServer() {
         return;
       }
 
-      const [profile] = await db
-        .select({ assignedDoctorId: patientProfiles.assignedDoctorId })
-        .from(patientProfiles)
-        .where(eq(patientProfiles.userId, patientId))
-        .limit(1);
+      const [profile] = await withDbRetry(() =>
+        db
+          .select({ assignedDoctorId: patientProfiles.assignedDoctorId })
+          .from(patientProfiles)
+          .where(eq(patientProfiles.userId, patientId))
+          .limit(1),
+      );
 
       const resolvedDoctorId = doctorId ?? profile?.assignedDoctorId ?? null;
 
-      // Fast server-side document verification (never auto-approves PDFs, blank, unclear, expired, or mismatched uploads)
+      // Run OCR/document authenticity check (stored as metadata; never discards the uploaded photo)
       const verification = await verifyPrescriptionDocument(fileMimeType, fileDataUrl, medicineNameSnapshot);
+      const ocrText = [verification.issuedSummary, verification.doctorNotes].filter(Boolean).join(' — ').slice(0, 1000) || null;
 
       const [inserted] = await db
         .insert(prescriptions)
@@ -2350,6 +2811,7 @@ async function startServer() {
           fileMimeType,
           fileSize,
           fileDataUrl,
+          ocrText,
           status: verification.status,
           issuedSummary: verification.issuedSummary,
           doctorNotes: verification.doctorNotes,
@@ -2357,7 +2819,19 @@ async function startServer() {
         })
         .returning();
 
-      res.status(201).json({ prescription: inserted });
+      const savedUrl = savePrescriptionToDisk(inserted.id, fileMimeType, fileDataUrl);
+      let finalRx = inserted;
+      if (savedUrl) {
+        const [withUrl] = await db
+          .update(prescriptions)
+          .set({ fileUrl: savedUrl })
+          .where(eq(prescriptions.id, inserted.id))
+          .returning();
+        if (withUrl) finalRx = withUrl;
+      }
+
+      emitSyncEvent('prescription_updated', { entityId: finalRx.id, patientId, status: finalRx.status });
+      res.status(201).json({ prescription: finalRx });
     } catch (error) {
       console.error('Failed to upload prescription:', error);
       res.status(500).json({ error: 'Unable to upload prescription.' });
@@ -2402,11 +2876,13 @@ async function startServer() {
           status: verification.status,
           issuedSummary: verification.issuedSummary,
           doctorNotes: verification.doctorNotes,
+          ocrText: [verification.issuedSummary, verification.doctorNotes].filter(Boolean).join(' — ').slice(0, 1000) || null,
           reviewedAt: verification.reviewedAt,
         })
         .where(and(eq(prescriptions.id, id), eq(prescriptions.patientId, patientId)))
         .returning();
 
+      emitSyncEvent('prescription_updated', { entityId: updated.id, patientId, status: updated.status });
       res.json({ prescription: updated });
     } catch (error) {
       console.error('Failed to verify prescription:', error);
@@ -2438,6 +2914,8 @@ async function startServer() {
       await db
         .delete(prescriptions)
         .where(and(eq(prescriptions.id, id), eq(prescriptions.patientId, patientId)));
+      removePrescriptionFromDisk(id);
+      emitSyncEvent('prescription_updated', { entityId: id, patientId, status: 'DELETED' });
       res.json({ deleted: true, id });
     } catch (error) {
       console.error('Failed to delete prescription:', error);
@@ -2447,24 +2925,79 @@ async function startServer() {
 
   // ==================== ORDER REDIRECT LOGS ====================
 
+  // Patient orders list computed directly from PostgreSQL (live Admin status sync)
+  app.get('/api/orders', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
+    try {
+      const patientId = req.auth!.userId!;
+      const rows = await withDbRetry(() =>
+        db
+          .select()
+          .from(orders)
+          .where(eq(orders.patientId, patientId))
+          .orderBy(desc(orders.createdAt))
+          .limit(100),
+      );
+      res.json({ orders: rows });
+    } catch (error) {
+      console.error('Failed to load patient orders:', error);
+      res.status(500).json({ error: 'Unable to load orders.' });
+    }
+  });
+
   app.get('/api/order-logs', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
     try {
       const patientId = req.auth!.userId!;
-      const rows = await db
-        .select()
-        .from(orderRedirectLogs)
-        .where(eq(orderRedirectLogs.patientId, patientId))
-        .orderBy(desc(orderRedirectLogs.clickedAt))
-        .limit(50);
+      const [rows, orderRows] = await Promise.all([
+        withDbRetry(() =>
+          db
+            .select()
+            .from(orderRedirectLogs)
+            .where(eq(orderRedirectLogs.patientId, patientId))
+            .orderBy(desc(orderRedirectLogs.clickedAt))
+            .limit(50),
+        ),
+        withDbRetry(() =>
+          db
+            .select()
+            .from(orders)
+            .where(eq(orders.patientId, patientId))
+            .orderBy(desc(orders.createdAt))
+            .limit(100),
+        ),
+      ]);
 
-      res.json({ logs: rows });
+      // Attach live PostgreSQL order status from Admin-managed orders table
+      const usedOrderIds = new Set<number>();
+      const enriched = rows.map((log) => {
+        const logTime = new Date(log.clickedAt).getTime();
+        const match = orderRows.find((o) => {
+          if (usedOrderIds.has(o.id)) return false;
+          if (o.pharmacyPartner !== log.pharmacyPartner) return false;
+          const sameMed =
+            (log.medicineId && o.medicineId === log.medicineId) ||
+            o.medicineName.toLowerCase() === log.medicineName.toLowerCase();
+          if (!sameMed) return false;
+          return Math.abs(new Date(o.createdAt).getTime() - logTime) <= 120_000;
+        });
+        if (match) usedOrderIds.add(match.id);
+        return {
+          ...log,
+          orderCode: match?.orderCode ?? null,
+          orderStatus: match?.status ?? null,
+          orderNotes: match?.notes ?? null,
+          unitPrice: match?.unitPrice ?? null,
+          totalAmount: match?.totalAmount ?? null,
+        };
+      });
+
+      res.json({ logs: enriched, orders: orderRows });
     } catch (error) {
       console.error('Failed to load order logs:', error);
       res.status(500).json({ error: 'Unable to load order history.' });
     }
   });
 
-  // Server-side order eligibility check (prevents stale/client-side Rx gate bypass)
+  // Order eligibility check — prescription photo is optional and NEVER blocks ordering
   app.get('/api/orders/eligibility', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
     try {
       await ensureSeeded();
@@ -2474,69 +3007,39 @@ async function startServer() {
       const prescriptionId = req.query['prescriptionId'] ? Number(req.query['prescriptionId']) : null;
 
       const resolvedMed = await resolveMedicineForOrder(medicineId, medicineName);
-      if (!resolvedMed || !resolvedMed.isRxRequired) {
+      if (!resolvedMed) {
         res.json({ eligible: true, isRxRequired: false, prescription: null, reason: null });
         return;
       }
 
-      const patientRxRows = await db
-        .select({
-          id: prescriptions.id,
-          medicineId: prescriptions.medicineId,
-          medicineNameSnapshot: prescriptions.medicineNameSnapshot,
-          fileName: prescriptions.fileName,
-          status: prescriptions.status,
-          doctorNotes: prescriptions.doctorNotes,
-        })
-        .from(prescriptions)
-        .where(eq(prescriptions.patientId, patientId))
-        .orderBy(desc(prescriptions.createdAt));
+      const patientRxRows = await withDbRetry(() =>
+        db
+          .select({
+            id: prescriptions.id,
+            medicineId: prescriptions.medicineId,
+            medicineNameSnapshot: prescriptions.medicineNameSnapshot,
+            fileName: prescriptions.fileName,
+            status: prescriptions.status,
+            doctorNotes: prescriptions.doctorNotes,
+          })
+          .from(prescriptions)
+          .where(eq(prescriptions.patientId, patientId))
+          .orderBy(desc(prescriptions.createdAt)),
+      );
 
-      const matchingApproved = patientRxRows.find(
+      const matched = patientRxRows.find(
         (rx) =>
-          rx.status === 'APPROVED' &&
           (!prescriptionId || rx.id === prescriptionId) &&
           rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
       );
 
-      if (matchingApproved) {
-        res.json({
-          eligible: true,
-          isRxRequired: true,
-          prescription: {
-            id: matchingApproved.id,
-            fileName: matchingApproved.fileName,
-            status: matchingApproved.status,
-          },
-          reason: null,
-        });
-        return;
-      }
-
-      const matchingPending = patientRxRows.find(
-        (rx) =>
-          rx.status === 'PENDING' &&
-          rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
-      );
-      const matchingRejected = patientRxRows.find(
-        (rx) =>
-          rx.status === 'REJECTED' &&
-          rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
-      );
-
       res.json({
-        eligible: false,
-        isRxRequired: true,
-        prescription: matchingPending
-          ? { id: matchingPending.id, fileName: matchingPending.fileName, status: matchingPending.status }
-          : matchingRejected
-            ? { id: matchingRejected.id, fileName: matchingRejected.fileName, status: matchingRejected.status }
-            : null,
-        reason: matchingPending
-          ? 'Your uploaded prescription is still Pending Verification. Ordering is locked until verified.'
-          : matchingRejected
-            ? matchingRejected.doctorNotes || 'Your prescription was rejected. Please upload a valid, clear prescription.'
-            : `A verified prescription for ${resolvedMed.name} is required before ordering.`,
+        eligible: true,
+        isRxRequired: Boolean(resolvedMed.isRxRequired),
+        prescription: matched
+          ? { id: matched.id, fileName: matched.fileName, status: matched.status }
+          : null,
+        reason: null,
       });
     } catch (error) {
       console.error('Failed to check order eligibility:', error);
@@ -2560,59 +3063,18 @@ async function startServer() {
         return;
       }
 
-      // Mandatory server-side Rx verification gate for every order log
+      // Prescription attachment is optional — do NOT block OTC or Rx ordering
       const resolvedMed = await resolveMedicineForOrder(medicineId, medicineName);
-      if (resolvedMed?.isRxRequired) {
-        const patientRxRows = await db
-          .select({
-            id: prescriptions.id,
-            patientId: prescriptions.patientId,
-            medicineId: prescriptions.medicineId,
-            medicineNameSnapshot: prescriptions.medicineNameSnapshot,
-            status: prescriptions.status,
-          })
-          .from(prescriptions)
-          .where(eq(prescriptions.patientId, patientId))
-          .orderBy(desc(prescriptions.createdAt));
-
-        const candidate = prescriptionId
-          ? patientRxRows.find((rx) => rx.id === prescriptionId)
-          : patientRxRows.find(
-              (rx) =>
-                rx.status === 'APPROVED' &&
-                rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
-            );
-
-        if (!candidate) {
-          const pendingMatch = patientRxRows.find(
-            (rx) =>
-              rx.status === 'PENDING' &&
-              rxMatchesMedicine(rx, { medicineId: resolvedMed.id, medicineName: resolvedMed.name }),
-          );
-          res.status(403).json({
-            error: pendingMatch
-              ? `Ordering locked: your prescription for ${resolvedMed.name} is still Pending Verification.`
-              : `Ordering locked: a verified prescription for ${resolvedMed.name} is required.`,
-          });
-          return;
-        }
-
-        if (candidate.status !== 'APPROVED') {
-          res.status(403).json({
-            error:
-              candidate.status === 'PENDING'
-                ? 'Ordering locked: this prescription is still Pending Verification.'
-                : 'Ordering locked: this prescription was rejected. Please upload a valid, clear prescription.',
-          });
-          return;
-        }
-
-        if (!rxMatchesMedicine(candidate, { medicineId: resolvedMed.id, medicineName: resolvedMed.name })) {
-          res.status(403).json({
-            error: `Ordering locked: the attached prescription does not match ${resolvedMed.name}.`,
-          });
-          return;
-        }
+      let linkedRxId: number | null = null;
+      if (prescriptionId && Number.isInteger(prescriptionId)) {
+        const [ownedRx] = await withDbRetry(() =>
+          db
+            .select({ id: prescriptions.id })
+            .from(prescriptions)
+            .where(and(eq(prescriptions.id, prescriptionId), eq(prescriptions.patientId, patientId)))
+            .limit(1),
+        );
+        if (ownedRx) linkedRxId = ownedRx.id;
       }
 
       const [inserted] = await db
@@ -2627,27 +3089,43 @@ async function startServer() {
         .returning();
 
       // Record live order entry for Admin Order Management & Analytics
+      let createdOrder: typeof orders.$inferSelect | null = null;
       try {
         const unitPrice = resolvedMed?.price ?? 120;
         const orderCode = `MB-${Date.now().toString(36).toUpperCase()}-${crypto.randomInt(100, 999)}`;
-        await db.insert(orders).values({
-          orderCode,
-          patientId,
-          medicineId: resolvedMed?.id ?? medicineId,
-          prescriptionId: resolvedMed?.isRxRequired ? prescriptionId : null,
-          medicineName: resolvedMed?.name ?? medicineName,
-          quantity: 1,
-          unitPrice,
-          totalAmount: unitPrice,
-          status: 'Pending',
-          pharmacyPartner,
-          notes: 'Created from patient pharmacy order flow',
-        });
+        const [ord] = await db
+          .insert(orders)
+          .values({
+            orderCode,
+            patientId,
+            medicineId: resolvedMed?.id ?? medicineId,
+            prescriptionId: linkedRxId,
+            medicineName: resolvedMed?.name ?? medicineName,
+            quantity: 1,
+            unitPrice,
+            totalAmount: unitPrice,
+            status: 'Pending',
+            pharmacyPartner,
+            notes: 'Created from patient pharmacy order flow',
+          })
+          .returning();
+        createdOrder = ord;
+        emitSyncEvent('order_updated', { entityId: ord.id, patientId, status: ord.status });
       } catch (orderErr) {
         console.warn('Order mirror insert skipped:', orderErr);
       }
 
-      res.status(201).json({ log: inserted });
+      res.status(201).json({
+        log: {
+          ...inserted,
+          orderCode: createdOrder?.orderCode ?? null,
+          orderStatus: createdOrder?.status ?? 'Pending',
+          orderNotes: createdOrder?.notes ?? null,
+          unitPrice: createdOrder?.unitPrice ?? resolvedMed?.price ?? 120,
+          totalAmount: createdOrder?.totalAmount ?? resolvedMed?.price ?? 120,
+        },
+        order: createdOrder,
+      });
     } catch (error) {
       console.error('Failed to log order click:', error);
       res.status(500).json({ error: 'Unable to log pharmacy redirect.' });
@@ -3034,6 +3512,9 @@ async function startServer() {
             emailVerified: true,
           })
           .returning();
+        if (inserted.passwordHash) {
+          await tx.insert(passwordHistory).values({ userId: inserted.id, passwordHash: inserted.passwordHash });
+        }
         return inserted;
       });
 
@@ -3214,7 +3695,9 @@ async function startServer() {
 
       const nowMs = Date.now();
       const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
-      const lowStockMedicines = allMeds.filter((m) => m.stockQuantity <= m.lowStockThreshold);
+      const lowStockMedicines = allMeds.filter(
+        (m) => m.stockQuantity != null && m.lowStockThreshold != null && m.stockQuantity <= m.lowStockThreshold,
+      );
       const expiringMedicines = allMeds.filter((m) => {
         if (!m.expiryDate) return false;
         const expMs = new Date(`${m.expiryDate}T00:00:00`).getTime();
@@ -3393,7 +3876,7 @@ async function startServer() {
       rows.sort((a, b) => {
         if (sort === 'price_desc') return b.price - a.price;
         if (sort === 'price_asc') return a.price - b.price;
-        if (sort === 'stock_asc') return a.stockQuantity - b.stockQuantity;
+        if (sort === 'stock_asc') return (a.stockQuantity ?? Number.MAX_SAFE_INTEGER) - (b.stockQuantity ?? Number.MAX_SAFE_INTEGER);
         if (sort === 'expiry_asc') return (a.expiryDate || '9999-99-99').localeCompare(b.expiryDate || '9999-99-99');
         return a.name.localeCompare(b.name);
       });
@@ -3408,29 +3891,40 @@ async function startServer() {
     try {
       const b = req.body ?? {};
       const name = typeof b.name === 'string' ? b.name.trim() : '';
-      const category = typeof b.category === 'string' ? b.category.trim() : 'General';
-      const dosageForm = typeof b.dosageForm === 'string' ? b.dosageForm.trim() : 'Tablet';
-      const strength = typeof b.strength === 'string' ? b.strength.trim() : '500mg';
-      const manufacturer = typeof b.manufacturer === 'string' ? b.manufacturer.trim() : 'MediBridge Pharma';
-      const usedFor = typeof b.usedFor === 'string' ? b.usedFor.trim() : '';
+      if (!name) {
+        res.status(400).json({ error: 'Medicine name is required.', field: 'name' });
+        return;
+      }
+      const category = typeof b.category === 'string' && b.category.trim() ? b.category.trim() : 'General';
+      const dosageForm = typeof b.dosageForm === 'string' && b.dosageForm.trim() ? b.dosageForm.trim() : 'Tablet';
+      const strength = typeof b.strength === 'string' && b.strength.trim() ? b.strength.trim() : 'Standard';
+      const manufacturer =
+        typeof b.manufacturer === 'string' && b.manufacturer.trim() ? b.manufacturer.trim() : 'MediBridge Catalog';
+      const usedFor = typeof b.usedFor === 'string' && b.usedFor.trim() ? b.usedFor.trim() : '';
       const genericName = typeof b.genericName === 'string' && b.genericName.trim() ? b.genericName.trim() : name;
       const activeIngredient =
         typeof b.activeIngredient === 'string' && b.activeIngredient.trim() ? b.activeIngredient.trim() : genericName;
-      const price = Math.max(1, Math.min(100000, Math.round(Number(b.price) || 120)));
-      const stockQuantity = Math.max(0, Math.min(100000, Math.floor(Number(b.stockQuantity) || 0)));
-      const lowStockThreshold = Math.max(0, Math.min(10000, Math.floor(Number(b.lowStockThreshold) || 10)));
+      const rawPrice = b.price === undefined || b.price === null || b.price === '' ? 0 : Number(b.price);
+      const price = Number.isFinite(rawPrice) ? Math.max(0, Math.min(100000, Math.round(rawPrice))) : 0;
+      const stockQuantity =
+        b.stockQuantity === undefined || b.stockQuantity === null || b.stockQuantity === ''
+          ? null
+          : Number.isFinite(Number(b.stockQuantity))
+            ? Math.max(0, Math.min(100000, Math.floor(Number(b.stockQuantity))))
+            : null;
+      const lowStockThreshold =
+        b.lowStockThreshold === undefined || b.lowStockThreshold === null || b.lowStockThreshold === ''
+          ? null
+          : Number.isFinite(Number(b.lowStockThreshold))
+            ? Math.max(0, Math.min(10000, Math.floor(Number(b.lowStockThreshold))))
+            : null;
       const expiryDate = isValidDateISO(b.expiryDate) ? b.expiryDate : null;
       const isRxRequired = Boolean(b.isRxRequired);
       const symptoms = Array.isArray(b.symptoms)
         ? b.symptoms.map((s: unknown) => String(s).trim()).filter(Boolean)
-        : typeof b.symptoms === 'string'
+        : typeof b.symptoms === 'string' && b.symptoms.trim()
           ? b.symptoms.split(',').map((s: string) => s.trim()).filter(Boolean)
           : [category.toLowerCase()];
-
-      if (!name || !usedFor) {
-        res.status(400).json({ error: 'Medicine name and description are required.' });
-        return;
-      }
 
       const limits = getDefaultDosageLimitForMedicine(name, strength, dosageForm);
       const imageUrl = sanitizeMedicineImageInput(b.imageUrl, dosageForm);
@@ -3446,7 +3940,7 @@ async function startServer() {
           category,
           isRxRequired,
           symptoms: symptoms.length > 0 ? symptoms : ['general care'],
-          usedFor,
+          usedFor: usedFor || `Listed in MediBridge catalog (${name})`,
           manufacturer,
           imageUrl,
           typicalUnitCount: Math.max(1, Math.floor(Number(b.typicalUnitCount) || 10)),
@@ -3461,6 +3955,7 @@ async function startServer() {
         .returning();
 
       await logAdminAction(req.auth, 'MEDICINE_CREATED', 'medicine', inserted.id, `Added ${inserted.name}`);
+      emitSyncEvent('medicine_updated', { entityId: inserted.id });
       res.status(201).json({ medicine: inserted });
     } catch (error) {
       console.error('Admin add medicine failed:', error);
@@ -3482,25 +3977,48 @@ async function startServer() {
       }
       const b = req.body ?? {};
       const updates: Partial<typeof medicines.$inferInsert> = {};
-      if (typeof b.name === 'string' && b.name.trim()) updates.name = b.name.trim();
+      if (typeof b.name === 'string') {
+        const trimmedName = b.name.trim();
+        if (!trimmedName) {
+          res.status(400).json({ error: 'Medicine name cannot be empty.', field: 'name' });
+          return;
+        }
+        updates.name = trimmedName;
+      }
       if (typeof b.genericName === 'string' && b.genericName.trim()) updates.genericName = b.genericName.trim();
       if (typeof b.activeIngredient === 'string' && b.activeIngredient.trim()) updates.activeIngredient = b.activeIngredient.trim();
       if (typeof b.strength === 'string' && b.strength.trim()) updates.strength = b.strength.trim();
       if (typeof b.dosageForm === 'string' && b.dosageForm.trim()) updates.dosageForm = b.dosageForm.trim();
       if (typeof b.category === 'string' && b.category.trim()) updates.category = b.category.trim();
-      if (typeof b.usedFor === 'string' && b.usedFor.trim()) updates.usedFor = b.usedFor.trim();
+      if (typeof b.usedFor === 'string') updates.usedFor = b.usedFor.trim() || existing.usedFor;
       if (typeof b.manufacturer === 'string' && b.manufacturer.trim()) updates.manufacturer = b.manufacturer.trim();
       if (typeof b.notes === 'string') updates.notes = b.notes.trim() || null;
       if (b.isRxRequired !== undefined) updates.isRxRequired = Boolean(b.isRxRequired);
-      if (b.price !== undefined) updates.price = Math.max(1, Math.min(100000, Math.round(Number(b.price) || 1)));
-      if (b.stockQuantity !== undefined) updates.stockQuantity = Math.max(0, Math.min(100000, Math.floor(Number(b.stockQuantity) || 0)));
-      if (b.lowStockThreshold !== undefined) updates.lowStockThreshold = Math.max(0, Math.min(10000, Math.floor(Number(b.lowStockThreshold) || 0)));
+      if (b.price !== undefined) {
+        const rawPrice = b.price === null || b.price === '' ? 0 : Number(b.price);
+        updates.price = Number.isFinite(rawPrice) ? Math.max(0, Math.min(100000, Math.round(rawPrice))) : 0;
+      }
+      if (b.stockQuantity === null || b.stockQuantity === '') {
+        updates.stockQuantity = null;
+      } else if (b.stockQuantity !== undefined && Number.isFinite(Number(b.stockQuantity))) {
+        updates.stockQuantity = Math.max(0, Math.min(100000, Math.floor(Number(b.stockQuantity))));
+      }
+      if (b.lowStockThreshold === null || b.lowStockThreshold === '') {
+        updates.lowStockThreshold = null;
+      } else if (b.lowStockThreshold !== undefined && Number.isFinite(Number(b.lowStockThreshold))) {
+        updates.lowStockThreshold = Math.max(0, Math.min(10000, Math.floor(Number(b.lowStockThreshold))));
+      }
       if (b.expiryDate === null || b.expiryDate === '') updates.expiryDate = null;
       else if (isValidDateISO(b.expiryDate)) updates.expiryDate = b.expiryDate;
       if (b.imageUrl !== undefined) updates.imageUrl = sanitizeMedicineImageInput(b.imageUrl, updates.dosageForm ?? existing.dosageForm);
 
+      if (Object.keys(updates).length === 0) {
+        res.json({ medicine: existing });
+        return;
+      }
       const [updated] = await db.update(medicines).set(updates).where(eq(medicines.id, id)).returning();
       await logAdminAction(req.auth, 'MEDICINE_UPDATED', 'medicine', id, `Updated ${updated.name}`);
+      emitSyncEvent('medicine_updated', { entityId: updated.id });
       res.json({ medicine: updated });
     } catch (error) {
       console.error('Admin update medicine failed:', error);
@@ -3521,6 +4039,7 @@ async function startServer() {
         return;
       }
       await logAdminAction(req.auth, 'MEDICINE_DELETED', 'medicine', id, `Deleted ${deleted.name}`);
+      emitSyncEvent('medicine_updated', { entityId: id });
       res.json({ deleted: true, id });
     } catch (error) {
       console.error('Admin delete medicine failed:', error);
@@ -3532,7 +4051,7 @@ async function startServer() {
   app.get('/api/admin/inventory', ...adminGuard, async (_req: AuthRequest, res) => {
     try {
       await ensureSeeded();
-      const rows = await withDbRetry(() => db.select().from(medicines).orderBy(medicines.stockQuantity));
+      const rows = await withDbRetry(() => db.select().from(medicines).orderBy(medicines.name));
       const nowMs = Date.now();
       const items = rows.map((m) => {
         const expMs = m.expiryDate ? new Date(`${m.expiryDate}T00:00:00`).getTime() : null;
@@ -3544,7 +4063,7 @@ async function startServer() {
               ? 'EXPIRED'
               : daysToExpiry !== null && daysToExpiry <= 30
                 ? 'EXPIRING_SOON'
-                : m.stockQuantity <= m.lowStockThreshold
+                : m.stockQuantity != null && m.lowStockThreshold != null && m.stockQuantity <= m.lowStockThreshold
                   ? 'LOW_STOCK'
                   : 'IN_STOCK';
         return { ...m, daysToExpiry, inventoryStatus: status };
@@ -3585,6 +4104,7 @@ async function startServer() {
         id,
         `${updated.name}: stock=${updated.stockQuantity}, expiry=${updated.expiryDate ?? 'n/a'}`,
       );
+      emitSyncEvent('medicine_updated', { entityId: updated.id });
       res.json({ item: updated });
     } catch (error) {
       console.error('Admin inventory update failed:', error);
@@ -3597,29 +4117,31 @@ async function startServer() {
     try {
       const status = typeof req.query['status'] === 'string' ? req.query['status'] : 'ALL';
       const q = typeof req.query['q'] === 'string' ? req.query['q'].trim().toLowerCase() : '';
-      const rows = await db
-        .select({
-          id: orders.id,
-          orderCode: orders.orderCode,
-          patientId: orders.patientId,
-          customerName: users.name,
-          customerEmail: users.email,
-          customerPhone: users.phone,
-          medicineId: orders.medicineId,
-          prescriptionId: orders.prescriptionId,
-          medicineName: orders.medicineName,
-          quantity: orders.quantity,
-          unitPrice: orders.unitPrice,
-          totalAmount: orders.totalAmount,
-          status: orders.status,
-          pharmacyPartner: orders.pharmacyPartner,
-          notes: orders.notes,
-          createdAt: orders.createdAt,
-          updatedAt: orders.updatedAt,
-        })
-        .from(orders)
-        .innerJoin(users, eq(orders.patientId, users.id))
-        .orderBy(desc(orders.createdAt));
+      const rows = await withDbRetry(() =>
+        db
+          .select({
+            id: orders.id,
+            orderCode: orders.orderCode,
+            patientId: orders.patientId,
+            customerName: users.name,
+            customerEmail: users.email,
+            customerPhone: users.phone,
+            medicineId: orders.medicineId,
+            prescriptionId: orders.prescriptionId,
+            medicineName: orders.medicineName,
+            quantity: orders.quantity,
+            unitPrice: orders.unitPrice,
+            totalAmount: orders.totalAmount,
+            status: orders.status,
+            pharmacyPartner: orders.pharmacyPartner,
+            notes: orders.notes,
+            createdAt: orders.createdAt,
+            updatedAt: orders.updatedAt,
+          })
+          .from(orders)
+          .innerJoin(users, eq(orders.patientId, users.id))
+          .orderBy(desc(orders.createdAt)),
+      );
 
       let filtered = rows;
       if (status && status !== 'ALL') filtered = filtered.filter((r) => r.status === status);
@@ -3665,6 +4187,7 @@ async function startServer() {
         return;
       }
       await logAdminAction(req.auth, 'ORDER_STATUS_UPDATED', 'order', updated.orderCode, `Status -> ${nextStatus}`);
+      emitSyncEvent('order_updated', { entityId: updated.id, patientId: updated.patientId, status: nextStatus });
       res.json({ order: updated });
     } catch (error) {
       console.error('Admin order status update failed:', error);
@@ -3676,28 +4199,32 @@ async function startServer() {
   app.get('/api/admin/prescriptions', ...adminGuard, async (req: AuthRequest, res) => {
     try {
       const status = typeof req.query['status'] === 'string' ? req.query['status'] : 'ALL';
-      const rows = await db
-        .select({
-          id: prescriptions.id,
-          patientId: prescriptions.patientId,
-          customerName: users.name,
-          customerEmail: users.email,
-          customerPhone: users.phone,
-          medicineId: prescriptions.medicineId,
-          medicineNameSnapshot: prescriptions.medicineNameSnapshot,
-          fileName: prescriptions.fileName,
-          fileMimeType: prescriptions.fileMimeType,
-          fileSize: prescriptions.fileSize,
-          fileDataUrl: prescriptions.fileDataUrl,
-          status: prescriptions.status,
-          doctorNotes: prescriptions.doctorNotes,
-          issuedSummary: prescriptions.issuedSummary,
-          reviewedAt: prescriptions.reviewedAt,
-          createdAt: prescriptions.createdAt,
-        })
-        .from(prescriptions)
-        .innerJoin(users, eq(prescriptions.patientId, users.id))
-        .orderBy(desc(prescriptions.createdAt));
+      const rows = await withDbRetry(() =>
+        db
+          .select({
+            id: prescriptions.id,
+            patientId: prescriptions.patientId,
+            customerName: users.name,
+            customerEmail: users.email,
+            customerPhone: users.phone,
+            medicineId: prescriptions.medicineId,
+            medicineNameSnapshot: prescriptions.medicineNameSnapshot,
+            fileName: prescriptions.fileName,
+            fileMimeType: prescriptions.fileMimeType,
+            fileSize: prescriptions.fileSize,
+            fileDataUrl: prescriptions.fileDataUrl,
+            fileUrl: prescriptions.fileUrl,
+            ocrText: prescriptions.ocrText,
+            status: prescriptions.status,
+            doctorNotes: prescriptions.doctorNotes,
+            issuedSummary: prescriptions.issuedSummary,
+            reviewedAt: prescriptions.reviewedAt,
+            createdAt: prescriptions.createdAt,
+          })
+          .from(prescriptions)
+          .innerJoin(users, eq(prescriptions.patientId, users.id))
+          .orderBy(desc(prescriptions.createdAt)),
+      );
 
       const filtered = status && status !== 'ALL' ? rows.filter((r) => r.status === status) : rows;
       res.json({ prescriptions: filtered });
@@ -3741,6 +4268,7 @@ async function startServer() {
         id,
         notes || `${updated.medicineNameSnapshot || updated.fileName} -> ${nextStatus}`,
       );
+      emitSyncEvent('prescription_updated', { entityId: updated.id, patientId: updated.patientId, status: nextStatus });
       res.json({ prescription: updated });
     } catch (error) {
       console.error('Admin prescription review failed:', error);
@@ -3753,25 +4281,29 @@ async function startServer() {
     try {
       const q = typeof req.query['q'] === 'string' ? req.query['q'].trim().toLowerCase() : '';
       const [userRows, orderRows, rxRows] = await Promise.all([
-        db
-          .select({
-            id: users.id,
-            name: users.name,
-            email: users.email,
-            username: users.username,
-            phone: users.phone,
-            status: users.status,
-            emailVerified: users.emailVerified,
-            createdAt: users.createdAt,
-            age: patientProfiles.age,
-            bloodGroup: patientProfiles.bloodGroup,
-          })
-          .from(users)
-          .leftJoin(patientProfiles, eq(users.id, patientProfiles.userId))
-          .where(eq(users.role, 'PATIENT'))
-          .orderBy(desc(users.createdAt)),
-        db.select().from(orders).orderBy(desc(orders.createdAt)),
-        db.select({ id: prescriptions.id, patientId: prescriptions.patientId, status: prescriptions.status }).from(prescriptions),
+        withDbRetry(() =>
+          db
+            .select({
+              id: users.id,
+              name: users.name,
+              email: users.email,
+              username: users.username,
+              phone: users.phone,
+              status: users.status,
+              emailVerified: users.emailVerified,
+              createdAt: users.createdAt,
+              age: patientProfiles.age,
+              bloodGroup: patientProfiles.bloodGroup,
+            })
+            .from(users)
+            .leftJoin(patientProfiles, eq(users.id, patientProfiles.userId))
+            .where(eq(users.role, 'PATIENT'))
+            .orderBy(desc(users.createdAt)),
+        ),
+        withDbRetry(() => db.select().from(orders).orderBy(desc(orders.createdAt))),
+        withDbRetry(() =>
+          db.select({ id: prescriptions.id, patientId: prescriptions.patientId, status: prescriptions.status }).from(prescriptions),
+        ),
       ]);
 
       let customers = userRows.map((u) => {
@@ -3823,6 +4355,7 @@ async function startServer() {
         return;
       }
       await logAdminAction(req.auth, `CUSTOMER_${status}`, 'user', id, `${updated.email} -> ${status}`);
+      emitSyncEvent('customer_updated', { entityId: id, patientId: id, status });
       res.json({ customer: updated });
     } catch (error) {
       console.error('Admin customer update failed:', error);
@@ -3833,11 +4366,13 @@ async function startServer() {
   // Admin Audit Logs
   app.get('/api/admin/audit-logs', ...adminGuard, async (_req: AuthRequest, res) => {
     try {
-      const logs = await db
-        .select()
-        .from(adminAuditLogs)
-        .orderBy(desc(adminAuditLogs.createdAt))
-        .limit(100);
+      const logs = await withDbRetry(() =>
+        db
+          .select()
+          .from(adminAuditLogs)
+          .orderBy(desc(adminAuditLogs.createdAt))
+          .limit(100),
+      );
       res.json({ logs });
     } catch (error) {
       console.error('Admin audit logs failed:', error);
@@ -3919,7 +4454,7 @@ async function startServer() {
       const lines = [
         csvRow(['ID', 'Name', 'Category', 'Dosage Form', 'Strength', 'Manufacturer', 'Price (INR)', 'Stock', 'Low Stock Threshold', 'Expiry Date', 'Rx Required']),
         ...meds.map((m) =>
-          csvRow([m.id, m.name, m.category, m.dosageForm, m.strength, m.manufacturer, m.price, m.stockQuantity, m.lowStockThreshold, m.expiryDate ?? '', m.isRxRequired ? 'Yes' : 'No']),
+          csvRow([m.id, m.name, m.category, m.dosageForm, m.strength, m.manufacturer, m.price, m.stockQuantity ?? '', m.lowStockThreshold ?? '', m.expiryDate ?? '', m.isRxRequired ? 'Yes' : 'No']),
         ),
       ];
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
