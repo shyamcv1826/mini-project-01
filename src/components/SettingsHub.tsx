@@ -23,7 +23,7 @@ import {
   EyeOff,
 } from 'lucide-react';
 import type { AppUser, OrderRedirectLog, Prescription, Reminder, SavedMedicineSearch } from '../types.ts';
-import { apiFetch } from '../lib/api.ts';
+import { apiFetch, setSessionToken } from '../lib/api.ts';
 import { playTonePreview } from '../lib/alarm.ts';
 import { useLanguage } from '../lib/i18n.ts';
 import {
@@ -115,6 +115,7 @@ export function SettingsHub({
 
   // Email verification resend state
   const [resendingVerify, setResendingVerify] = useState(false);
+  const [verifyCooldownSec, setVerifyCooldownSec] = useState(0);
   const [verifyFeedback, setVerifyFeedback] = useState<{ message: string; url?: string } | null>(null);
 
   // Privacy & Security state
@@ -324,15 +325,25 @@ export function SettingsHub({
     }
   };
 
+  useEffect(() => {
+    if (verifyCooldownSec <= 0) return;
+    const t = window.setTimeout(() => setVerifyCooldownSec((s) => Math.max(0, s - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [verifyCooldownSec]);
+
   const handleResendVerification = async () => {
+    if (verifyCooldownSec > 0) return;
     setResendingVerify(true);
     setVerifyFeedback(null);
     try {
-      const res = await apiFetch<{ message: string; verificationPreviewUrl?: string }>(
+      const res = await apiFetch<{ message: string; verificationPreviewUrl?: string; retryAfterSeconds?: number }>(
         '/api/auth/resend-verification',
         { method: 'POST' },
       );
       setVerifyFeedback({ message: res.message, url: res.verificationPreviewUrl });
+      if (res.retryAfterSeconds && res.retryAfterSeconds > 0) {
+        setVerifyCooldownSec(res.retryAfterSeconds);
+      }
     } catch (err) {
       setVerifyFeedback({ message: err instanceof Error ? err.message : 'Unable to resend verification.' });
     } finally {
@@ -363,7 +374,13 @@ export function SettingsHub({
     }
     setChangingPw(true);
     try {
-      const res = await apiFetch<{ changed: boolean; hasPassword?: boolean; message: string }>(
+      const res = await apiFetch<{
+        changed: boolean;
+        hasPassword?: boolean;
+        token?: string;
+        refreshToken?: string;
+        message: string;
+      }>(
         '/api/auth/change-password',
         {
           method: 'POST',
@@ -374,6 +391,9 @@ export function SettingsHub({
           }),
         },
       );
+      if (res.token) {
+        setSessionToken(res.token, res.refreshToken ?? null);
+      }
       setPwSuccess(res.message);
       setCurrentPassword('');
       setNewPassword('');
@@ -642,11 +662,15 @@ export function SettingsHub({
                       </span>
                       <button
                         type="button"
-                        disabled={resendingVerify}
+                        disabled={resendingVerify || verifyCooldownSec > 0}
                         onClick={() => void handleResendVerification()}
-                        className="font-semibold text-[#0D9488] hover:underline cursor-pointer"
+                        className="font-semibold text-[#0D9488] hover:underline disabled:opacity-50 cursor-pointer"
                       >
-                        {resendingVerify ? 'Sending…' : 'Send verification link'}
+                        {resendingVerify
+                          ? 'Sending…'
+                          : verifyCooldownSec > 0
+                            ? `Resend in ${verifyCooldownSec}s`
+                            : 'Send verification link'}
                       </button>
                     </>
                   )}

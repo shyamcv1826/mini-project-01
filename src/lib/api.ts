@@ -1,13 +1,61 @@
 import { auth } from './firebase.ts';
 
 let inMemorySessionToken: string | null = null;
+let inMemoryRefreshToken: string | null = null;
+let refreshInFlight: Promise<string | null> | null = null;
 
-export function setSessionToken(token: string | null): void {
+export function setSessionToken(token: string | null, refreshToken?: string | null): void {
   inMemorySessionToken = token;
+  if (refreshToken !== undefined) {
+    inMemoryRefreshToken = refreshToken;
+  } else if (token === null) {
+    inMemoryRefreshToken = null;
+  }
 }
 
 export function getSessionToken(): string | null {
   return inMemorySessionToken;
+}
+
+export function getRefreshToken(): string | null {
+  return inMemoryRefreshToken;
+}
+
+async function rotateAccessToken(): Promise<string | null> {
+  if (!inMemoryRefreshToken) return null;
+  if (refreshInFlight) return refreshInFlight;
+
+  refreshInFlight = (async () => {
+    try {
+      const res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: inMemoryRefreshToken }),
+      });
+      if (!res.ok) {
+        inMemorySessionToken = null;
+        inMemoryRefreshToken = null;
+        return null;
+      }
+      const data = (await res.json()) as { token?: string; refreshToken?: string };
+      if (!data.token) {
+        inMemorySessionToken = null;
+        inMemoryRefreshToken = null;
+        return null;
+      }
+      inMemorySessionToken = data.token;
+      if (data.refreshToken) {
+        inMemoryRefreshToken = data.refreshToken;
+      }
+      return data.token;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+
+  return refreshInFlight;
 }
 
 export async function getActiveBearerToken(): Promise<string | null> {
@@ -23,15 +71,13 @@ export async function getActiveBearerToken(): Promise<string | null> {
 export async function apiFetch<T = unknown>(
   input: string,
   init: RequestInit = {},
-  options: { requireAuth?: boolean } = {},
+  options: { requireAuth?: boolean; _retriedAfterRefresh?: boolean } = {},
 ): Promise<T> {
   const headers = new Headers(init.headers);
-  const token = await getActiveBearerToken();
+  const token = options.requireAuth === false ? null : await getActiveBearerToken();
 
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
-  } else if (options.requireAuth !== false) {
-    // Allow callers to explicitly pass requireAuth: false for public routes
   }
 
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
@@ -39,6 +85,21 @@ export async function apiFetch<T = unknown>(
   }
 
   const res = await fetch(input, { ...init, headers });
+
+  // Attempt single-flight rotating token refresh on expired short-lived access tokens
+  if (
+    res.status === 401 &&
+    options.requireAuth !== false &&
+    !options._retriedAfterRefresh &&
+    inMemoryRefreshToken &&
+    input !== '/api/auth/refresh'
+  ) {
+    const nextToken = await rotateAccessToken();
+    if (nextToken) {
+      return apiFetch<T>(input, init, { ...options, _retriedAfterRefresh: true });
+    }
+  }
+
   const text = await res.text();
   let data: unknown = null;
   if (text) {
@@ -58,9 +119,14 @@ export async function apiFetch<T = unknown>(
       data && typeof data === 'object' && 'field' in data && typeof (data as { field: unknown }).field === 'string'
         ? (data as { field: string }).field
         : undefined;
-    const err = new Error(errMsg) as Error & { status?: number; field?: string };
+    const code =
+      data && typeof data === 'object' && 'code' in data && typeof (data as { code: unknown }).code === 'string'
+        ? (data as { code: string }).code
+        : undefined;
+    const err = new Error(errMsg) as Error & { status?: number; field?: string; code?: string };
     err.status = res.status;
     if (field) err.field = field;
+    if (code) err.code = code;
     throw err;
   }
 

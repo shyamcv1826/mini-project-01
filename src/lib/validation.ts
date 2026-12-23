@@ -1,3 +1,17 @@
+import {
+  EMAIL_MUST_START_WITH_LETTER_ERROR,
+  EMAIL_STARTS_WITH_LETTER_REGEX,
+  GMAIL_STARTS_WITH_LETTER_REGEX,
+  validateEmailStartsWithLetter,
+} from '../../shared/validation.ts';
+
+export {
+  EMAIL_MUST_START_WITH_LETTER_ERROR,
+  EMAIL_STARTS_WITH_LETTER_REGEX,
+  GMAIL_STARTS_WITH_LETTER_REGEX,
+  validateEmailStartsWithLetter,
+};
+
 export interface PasswordPolicyResult {
   valid: boolean;
   error?: string;
@@ -48,7 +62,7 @@ export const EMAIL_UPPERCASE_ERROR = 'Gmail/email addresses must be in lowercase
 export interface EmailValidationResult {
   valid: boolean;
   normalized: string;
-  code?: 'INVALID_EMAIL_CASE' | 'INVALID_EMAIL_FORMAT';
+  code?: 'INVALID_EMAIL_CASE' | 'INVALID_EMAIL_FORMAT' | 'INVALID_EMAIL_START';
   error?: string;
 }
 
@@ -114,8 +128,26 @@ export function validateEmail(email: string): EmailValidationResult {
     };
   }
 
+  // Must start with an ASCII alphabet letter (a-z or A-Z)
+  if (!/^[a-zA-Z]/.test(trimmed)) {
+    return {
+      valid: false,
+      normalized,
+      code: 'INVALID_EMAIL_START',
+      error: EMAIL_MUST_START_WITH_LETTER_ERROR,
+    };
+  }
+
   const isGmailDomain = domain === 'gmail.com' || domain === 'googlemail.com';
   if (isGmailDomain) {
+    if (domain === 'gmail.com' && !GMAIL_STARTS_WITH_LETTER_REGEX.test(normalized)) {
+      return {
+        valid: false,
+        normalized,
+        code: 'INVALID_EMAIL_FORMAT',
+        error: 'Gmail addresses must start with a letter and may only contain lowercase letters, numbers, and single dots.',
+      };
+    }
     if (local.length < 6 || local.length > 30) {
       return {
         valid: false,
@@ -156,7 +188,7 @@ export interface LoginIdentifierResult {
   normalized: string;
   phoneE164?: string;
   phoneDigits?: string;
-  code?: 'INVALID_EMAIL_CASE' | 'INVALID_IDENTIFIER';
+  code?: 'INVALID_EMAIL_CASE' | 'INVALID_IDENTIFIER' | 'INVALID_EMAIL_START';
   error?: string;
 }
 
@@ -172,15 +204,15 @@ export function validateLoginIdentifier(rawIdentifier: string): LoginIdentifierR
     };
   }
 
-  // Email path (must pass strict lowercase email rules)
+  // Email path: normalize whitespace & case, then enforce shared letter-start regex
   if (trimmed.includes('@')) {
-    const emailCheck = validateEmail(trimmed);
+    const emailCheck = validateEmailStartsWithLetter(trimmed);
     if (!emailCheck.valid) {
       return {
         valid: false,
         kind: 'invalid',
         normalized: emailCheck.normalized,
-        code: emailCheck.code === 'INVALID_EMAIL_CASE' ? 'INVALID_EMAIL_CASE' : 'INVALID_IDENTIFIER',
+        code: emailCheck.code === 'INVALID_EMAIL_START' ? 'INVALID_EMAIL_START' : 'INVALID_IDENTIFIER',
         error: emailCheck.error,
       };
     }

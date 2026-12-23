@@ -43,6 +43,7 @@ export interface TranslationStrings {
   alreadyHaveAccount: string;
   fullName: string;
   emailAddress: string;
+  emailMustStartWithLetter: string;
   password: string;
   mobileNumber: string;
   age: string;
@@ -171,6 +172,7 @@ const en: TranslationStrings = {
   alreadyHaveAccount: 'Already have an account?',
   fullName: 'Full name',
   emailAddress: 'Email address',
+  emailMustStartWithLetter: 'Email must start with a letter (a–z) and cannot begin with a number.',
   password: 'Password',
   mobileNumber: 'Mobile number (10 digits)',
   age: 'Age',
@@ -299,6 +301,7 @@ const hi: TranslationStrings = {
   alreadyHaveAccount: 'पहले से खाता है?',
   fullName: 'पूरा नाम',
   emailAddress: 'ईमेल पता',
+  emailMustStartWithLetter: 'ईमेल एक अक्षर (a–z) से शुरू होना चाहिए और किसी संख्या या विशेष चिह्न से शुरू नहीं हो सकता।',
   password: 'पासवर्ड',
   mobileNumber: 'मोबाइल नंबर (10 अंक)',
   age: 'आयु',
@@ -427,6 +430,7 @@ const kn: TranslationStrings = {
   alreadyHaveAccount: 'ಈಗಾಗಲೇ ಖಾತೆ ಇದೆಯೇ?',
   fullName: 'ಪೂರ್ಣ ಹೆಸರು',
   emailAddress: 'ಇಮೇಲ್ ವಿಳಾಸ',
+  emailMustStartWithLetter: 'ಇಮೇಲ್ ಅಕ್ಷರದಿಂದ (a–z) ಪ್ರಾರಂಭವಾಗಬೇಕು ಮತ್ತು ಸಂಖ್ಯೆ ಅಥವಾ ವಿಶೇಷ ಚಿಹ್ನೆಯಿಂದ ಪ್ರಾರಂಭವಾಗಬಾರದು.',
   password: 'ಪಾಸ್‌ವರ್ಡ್',
   mobileNumber: 'ಮೊಬೈಲ್ ಸಂಖ್ಯೆ (10 ಅಂಕಿಗಳು)',
   age: 'ವಯಸ್ಸು',

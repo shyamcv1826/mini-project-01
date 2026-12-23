@@ -24,6 +24,7 @@ import {
   MAX_USER_AGE,
   validateAge,
   validateEmail,
+  validateEmailStartsWithLetter,
   validateLoginIdentifier,
   validatePasswordPolicy,
   validatePhone,
@@ -269,9 +270,15 @@ export function AuthPortal({
       }
       const eCheck = validateEmail(email);
       if (!eCheck.valid) {
-        setError(eCheck.error || 'Please enter a valid email address.');
+        const msg =
+          eCheck.code === 'INVALID_EMAIL_START'
+            ? t.emailMustStartWithLetter
+            : eCheck.error || 'Please enter a valid email address.';
+        setEmailInlineError(msg);
+        setError(msg);
         return;
       }
+      setEmailInlineError(null);
       if (!phoneValidation.valid) {
         setError(phoneValidation.error || 'Please enter a valid 10-digit mobile number.');
         return;
@@ -298,7 +305,10 @@ export function AuthPortal({
     if (mode === 'login') {
       const idCheck = validateLoginIdentifier(email);
       if (!idCheck.valid) {
-        const msg = idCheck.error || 'Please enter a valid email address, 10-digit mobile number, or username.';
+        const msg =
+          idCheck.code === 'INVALID_EMAIL_START'
+            ? t.emailMustStartWithLetter
+            : idCheck.error || 'Please enter a valid email address, 10-digit mobile number, or username.';
         setEmailInlineError(msg);
         setError(msg);
         return;
@@ -310,7 +320,7 @@ export function AuthPortal({
     try {
       if (mode === 'login') {
         const rawIdentifier = email.trim();
-        const res = await apiFetch<{ token: string; user: AppUser }>(
+        const res = await apiFetch<{ token: string; refreshToken?: string; user: AppUser }>(
           '/api/auth/login',
           {
             method: 'POST',
@@ -323,11 +333,12 @@ export function AuthPortal({
           },
           { requireAuth: false },
         );
-        setSessionToken(res.token);
+        setSessionToken(res.token, res.refreshToken ?? null);
         onAuthenticated(res.user);
       } else {
         const res = await apiFetch<{
           token: string;
+          refreshToken?: string;
           user: AppUser;
           verificationPreviewUrl?: string;
         }>(
@@ -350,7 +361,7 @@ export function AuthPortal({
           },
           { requireAuth: false },
         );
-        setSessionToken(res.token);
+        setSessionToken(res.token, res.refreshToken ?? null);
         onAuthenticated(res.user);
       }
     } catch (err) {
@@ -372,7 +383,7 @@ export function AuthPortal({
           setLoading(false);
           return;
         }
-        const res = await apiFetch<{ token: string; user: AppUser }>(
+        const res = await apiFetch<{ token: string; refreshToken?: string; user: AppUser }>(
           '/api/admin/setup',
           {
             method: 'POST',
@@ -385,10 +396,10 @@ export function AuthPortal({
           },
           { requireAuth: false },
         );
-        setSessionToken(res.token);
+        setSessionToken(res.token, res.refreshToken ?? null);
         onAuthenticated(res.user);
       } else {
-        const res = await apiFetch<{ token: string; user: AppUser }>(
+        const res = await apiFetch<{ token: string; refreshToken?: string; user: AppUser }>(
           '/api/admin/login',
           {
             method: 'POST',
@@ -399,7 +410,7 @@ export function AuthPortal({
           },
           { requireAuth: false },
         );
-        setSessionToken(res.token);
+        setSessionToken(res.token, res.refreshToken ?? null);
         onAuthenticated(res.user);
       }
     } catch (err) {
@@ -413,11 +424,16 @@ export function AuthPortal({
     e.preventDefault();
     setForgotError(null);
     setForgotResult(null);
-    const eCheck = validateEmail(forgotEmail);
+    const eCheck = validateEmailStartsWithLetter(forgotEmail);
     if (!eCheck.valid) {
-      setForgotError(eCheck.error || 'Please enter a valid email address.');
+      setForgotError(
+        eCheck.code === 'INVALID_EMAIL_START'
+          ? t.emailMustStartWithLetter
+          : eCheck.error || 'Please enter a valid email address.',
+      );
       return;
     }
+    const normalizedEmail = eCheck.normalized;
     setForgotLoading(true);
     try {
       const res = await apiFetch<{
@@ -429,7 +445,7 @@ export function AuthPortal({
         '/api/auth/forgot-password',
         {
           method: 'POST',
-          body: JSON.stringify({ email: eCheck.normalized }),
+          body: JSON.stringify({ email: normalizedEmail }),
         },
         { requireAuth: false },
       );
@@ -483,13 +499,20 @@ export function AuthPortal({
     setError(null);
     setLoading(true);
     try {
+      // Clear any stale in-memory app session synchronously before opening the Google account picker
       setSessionToken(null);
-      await signInWithGoogle();
+      const outcome = await signInWithGoogle();
+      if (outcome.status === 'cancelled' || outcome.status === 'redirecting') {
+        return;
+      }
+      const idToken = await outcome.user.getIdToken(true);
       const me = await apiFetch<{
         needsOnboarding: boolean;
         user: AppUser | null;
         firebaseUser?: { uid: string; email: string; name: string };
-      }>('/api/auth/me');
+      }>('/api/auth/me', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      }, { requireAuth: false });
       if (me.needsOnboarding && me.firebaseUser) {
         onNeedsOnboarding(me.firebaseUser);
       } else if (me.user) {
@@ -857,18 +880,17 @@ export function AuthPortal({
                           autoComplete={mode === 'login' ? 'username' : 'email'}
                           value={email}
                           onBeforeInput={(e) => {
+                            if (mode !== 'signup') return;
                             const inputData = (e as unknown as { data?: string | null }).data;
-                            if (!inputData || !/[A-Z]/.test(inputData)) return;
-                            const isEmailContext = mode === 'signup' || email.includes('@') || inputData.includes('@');
-                            if (isEmailContext) {
+                            if (inputData && /[A-Z]/.test(inputData)) {
                               e.preventDefault();
                               setEmailInlineError(EMAIL_UPPERCASE_ERROR);
                             }
                           }}
                           onPaste={(e) => {
+                            if (mode !== 'signup') return;
                             const pasted = e.clipboardData.getData('text');
-                            const isEmailContext = mode === 'signup' || email.includes('@') || pasted.includes('@');
-                            if (isEmailContext && /[A-Z]/.test(pasted)) {
+                            if (/[A-Z]/.test(pasted)) {
                               e.preventDefault();
                               setEmailInlineError(EMAIL_UPPERCASE_ERROR);
                             }
@@ -876,9 +898,17 @@ export function AuthPortal({
                           onChange={(e) => {
                             const val = e.target.value;
                             setEmail(val);
-                            const isEmailContext = mode === 'signup' || val.includes('@');
-                            if (isEmailContext && /[A-Z]/.test(val)) {
-                              setEmailInlineError(EMAIL_UPPERCASE_ERROR);
+                            const trimmed = val.trim();
+                            if (mode === 'signup') {
+                              if (/[A-Z]/.test(val)) {
+                                setEmailInlineError(EMAIL_UPPERCASE_ERROR);
+                              } else if (trimmed && !/^[a-zA-Z]/.test(trimmed)) {
+                                setEmailInlineError(t.emailMustStartWithLetter);
+                              } else {
+                                setEmailInlineError(null);
+                              }
+                            } else if (trimmed.includes('@') && !/^[a-zA-Z]/.test(trimmed)) {
+                              setEmailInlineError(t.emailMustStartWithLetter);
                             } else {
                               setEmailInlineError(null);
                             }
@@ -886,7 +916,7 @@ export function AuthPortal({
                           placeholder={
                             mode === 'login'
                               ? 'Email, 10-digit mobile, or username'
-                              : 'Email address (lowercase, e.g. 123user@gmail.com)'
+                              : 'Email address (lowercase, e.g. user123@gmail.com)'
                           }
                           aria-label={mode === 'login' ? 'Email, mobile number, or username' : 'Email Address'}
                           className={`w-full rounded-lg bg-white/20 pl-11 pr-4 py-3 text-sm font-medium text-white placeholder:text-white/80 border focus:bg-white/28 focus:outline-none focus:ring-2 transition-all ${
@@ -1225,33 +1255,29 @@ export function AuthPortal({
                       spellCheck={false}
                       autoComplete="email"
                       value={forgotEmail}
-                      onBeforeInput={(e) => {
-                        const inputData = (e as unknown as { data?: string | null }).data;
-                        if (inputData && /[A-Z]/.test(inputData)) {
-                          e.preventDefault();
-                          setForgotError(EMAIL_UPPERCASE_ERROR);
-                        }
-                      }}
-                      onPaste={(e) => {
-                        const pasted = e.clipboardData.getData('text');
-                        if (/[A-Z]/.test(pasted)) {
-                          e.preventDefault();
-                          setForgotError(EMAIL_UPPERCASE_ERROR);
-                        }
-                      }}
                       onChange={(e) => {
                         const val = e.target.value;
                         setForgotEmail(val);
-                        if (/[A-Z]/.test(val)) {
-                          setForgotError(EMAIL_UPPERCASE_ERROR);
+                        const trimmed = val.trim();
+                        if (trimmed && !/^[a-zA-Z]/.test(trimmed)) {
+                          setForgotError(t.emailMustStartWithLetter);
                         } else {
                           setForgotError(null);
                         }
                       }}
-                      placeholder="123user@gmail.com (lowercase only)"
-                      className="w-full rounded-xl bg-slate-50 pl-10 pr-4 py-2.5 text-sm text-slate-900 border border-slate-200 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                      placeholder="user123@gmail.com"
+                      className={`w-full rounded-xl bg-slate-50 pl-10 pr-4 py-2.5 text-sm text-slate-900 border focus:bg-white focus:outline-none ${
+                        forgotError
+                          ? 'border-red-400 focus:border-red-500'
+                          : 'border-slate-200 focus:border-[#0D9488]'
+                      }`}
                     />
                   </div>
+                  {forgotError && (
+                    <p className="mt-1.5 text-[11px] font-medium text-red-600" role="alert">
+                      {forgotError}
+                    </p>
+                  )}
                 </div>
                 <div className="flex items-center justify-end gap-2">
                   <button

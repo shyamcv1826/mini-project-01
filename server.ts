@@ -33,14 +33,35 @@ import {
   resolveMedicineImage,
 } from './src/lib/medicineImages.ts';
 import {
+  DUMMY_PASSWORD_HASH,
   hashSecret,
   hashToken,
+  isLegacyPasswordHash,
   signPhoneVerifyToken,
+  signRefreshToken,
   signSessionToken,
   verifyPhoneVerifyToken,
+  verifyRefreshToken,
   verifySecret,
+  verifySessionToken,
 } from './src/lib/session.ts';
+import {
+  applyRateLimitHeaders,
+  checkRateLimit,
+  clearAuthFailures,
+  getClientIp,
+  logAuthEvent,
+  maskIdentifierForLog,
+  recordAuthFailure,
+  sameOriginCsrfGuard,
+  securityHeadersMiddleware,
+} from './src/lib/security.ts';
 import { isValidPharmacyUrl } from './src/lib/pharmacies.ts';
+import {
+  authEmailFieldSchema,
+  extractEmailZodError,
+  forgotPasswordBodySchema,
+} from './shared/validation.ts';
 import {
   sanitizeCsvCell,
   validateAge,
@@ -51,12 +72,13 @@ import {
   validateUsername,
 } from './src/lib/validation.ts';
 import {
+  getRevocationSettingKey,
+  isTokenRevokedForUser,
   requireAuth,
   requireRegistered,
   requireRole,
   type AuthRequest,
 } from './src/middleware/auth.ts';
-import { verifySessionToken } from './src/lib/session.ts';
 
 const PORT = Number(process.env['PORT'] || 3000);
 const isProduction = process.env['NODE_ENV'] === 'production';
@@ -305,6 +327,25 @@ async function ensureHashInPasswordHistory(
   if (existing.length === 0) {
     await txOrDb.insert(passwordHistory).values({ userId, passwordHash: hash });
   }
+}
+
+async function revokeUserSessions(
+  txOrDb: typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0],
+  userId: number,
+): Promise<void> {
+  const key = getRevocationSettingKey(userId);
+  const value = String(Date.now());
+  await txOrDb
+    .insert(systemSettings)
+    .values({ key, value, updatedAt: new Date() })
+    .onConflictDoUpdate({
+      target: systemSettings.key,
+      set: { value, updatedAt: new Date() },
+    });
+}
+
+function getConsumedRefreshKey(jti: string): string {
+  return `refresh_used:${hashToken(jti).slice(0, 32)}`;
 }
 
 async function fetchFullUser(userId: number) {
@@ -624,10 +665,51 @@ async function sendEmailViaResend(
 
 function getAppBaseUrl(req: express.Request): string {
   const configured = process.env['APP_URL']?.trim();
-  if (configured) return configured.replace(/\/$/, '');
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      console.warn('[AppUrl] Ignoring invalid APP_URL env value; falling back to request host headers.');
+    }
+  }
   const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http';
   const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || `localhost:${PORT}`;
   return `${proto}://${host}`;
+}
+
+const resendCooldownMap = new Map<string, number>();
+
+function getCooldownRemainingSeconds(key: string): number {
+  const expiresAt = resendCooldownMap.get(key);
+  if (!expiresAt) return 0;
+  const remaining = Math.ceil((expiresAt - Date.now()) / 1000);
+  if (remaining <= 0) {
+    resendCooldownMap.delete(key);
+    return 0;
+  }
+  return remaining;
+}
+
+function setCooldown(key: string, seconds: number): void {
+  resendCooldownMap.set(key, Date.now() + seconds * 1000);
+  if (resendCooldownMap.size > 5000) {
+    const now = Date.now();
+    for (const [k, exp] of resendCooldownMap.entries()) {
+      if (exp <= now) resendCooldownMap.delete(k);
+    }
+  }
+}
+
+function normalizeOtpPhone(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const checked = validateFullPhoneString(trimmed, '+91');
+  if (checked.valid && checked.e164) return checked.e164;
+  return normalizePhone(trimmed);
 }
 
 function csvRow(cells: unknown[]): string {
@@ -922,6 +1004,10 @@ const MAX_RX_FILE_BYTES = 2 * 1024 * 1024; // 2MB
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(securityHeadersMiddleware(isProduction));
+  app.use(sameOriginCsrfGuard);
   app.use(express.json({ limit: '8mb' }));
 
   // Public health check (no DB probe on boot)
@@ -933,7 +1019,7 @@ async function startServer() {
 
   // Public symptom & medicine catalog search
   // Real-time Server-Sent Events stream for Admin <-> Patient updates
-  app.get('/api/events', (req, res) => {
+  app.get('/api/events', async (req, res) => {
     const qToken = typeof req.query['token'] === 'string' ? req.query['token'].trim() : '';
     const authHeader = req.headers.authorization;
     const hToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -941,6 +1027,16 @@ async function startServer() {
     const session = rawToken ? verifySessionToken(rawToken) : null;
     if (!session) {
       res.status(401).json({ error: 'Unauthorized: Valid session token required for event stream.' });
+      return;
+    }
+    try {
+      const revoked = await isTokenRevokedForUser(session.userId, session.iatMs);
+      if (revoked) {
+        res.status(401).json({ error: 'Unauthorized: Session revoked.', code: 'SESSION_REVOKED' });
+        return;
+      }
+    } catch {
+      res.status(503).json({ error: 'Unable to validate session right now.' });
       return;
     }
 
@@ -1021,10 +1117,27 @@ async function startServer() {
   // Register via Email/Password with strict lowercase email + unique username + email verification token
   const handleRegister = async (req: express.Request, res: express.Response) => {
     try {
+      const ip = getClientIp(req);
+      const regLimit = checkRateLimit(`register:ip:${ip}`, { windowMs: 15 * 60 * 1000, maxRequests: 10 });
+      if (!regLimit.allowed) {
+        applyRateLimitHeaders(res, regLimit.retryAfterSeconds);
+        res.status(429).json({
+          error: `Too many registration attempts. Please try again in ${regLimit.retryAfterSeconds}s.`,
+          code: 'RATE_LIMITED',
+          retryAfterSeconds: regLimit.retryAfterSeconds,
+        });
+        return;
+      }
       await ensureSeeded();
       const body = req.body ?? {};
       const role = 'PATIENT' as const;
       const name = typeof body.name === 'string' ? body.name.trim() : '';
+      const zodEmail = authEmailFieldSchema.safeParse({ email: typeof body.email === 'string' ? body.email : '' });
+      if (!zodEmail.success) {
+        const parsedErr = extractEmailZodError(zodEmail.error);
+        res.status(400).json({ error: parsedErr.error, code: parsedErr.code, field: 'email' });
+        return;
+      }
       const emailCheck = validateEmailStrict(body.email);
       const usernameCheck = validateUsername(body.username);
       const password = typeof body.password === 'string' ? body.password : '';
@@ -1172,13 +1285,21 @@ async function startServer() {
         email: newUser.email,
         role,
       });
+      const refresh = signRefreshToken({
+        userId: newUser.id,
+        uid: newUser.uid,
+        email: newUser.email,
+        role,
+      });
 
       const fullUser = await fetchFullUser(newUser.id);
+      logAuthEvent('auth.register_success', { userId: newUser.id, ip: getClientIp(req) });
       res.status(201).json({
         token,
+        refreshToken: refresh.token,
         user: fullUser,
         emailVerificationSent: emailResult.ok,
-        verificationPreviewUrl: emailResult.ok ? undefined : verifyUrl,
+        verificationPreviewUrl: emailResult.ok || isProduction ? undefined : verifyUrl,
       });
     } catch (error) {
       if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
@@ -1202,16 +1323,43 @@ async function startServer() {
   app.post('/api/auth/register', handleRegister);
   app.post('/api/auth/signup', handleRegister);
 
-  // Login via lowercase Email, 10-digit Indian Mobile, or Username + Password
+  // Login via Email (case-insensitive), 10-digit Indian Mobile, or Username + Password
   app.post('/api/auth/login', async (req, res) => {
+    const ip = getClientIp(req);
     try {
+      const ipLimit = checkRateLimit(`login:ip:${ip}`, { windowMs: 15 * 60 * 1000, maxRequests: 30 });
+      if (!ipLimit.allowed) {
+        applyRateLimitHeaders(res, ipLimit.retryAfterSeconds);
+        logAuthEvent('auth.login_rate_limited', { scope: 'ip', ip, retryAfterSeconds: ipLimit.retryAfterSeconds });
+        res.status(429).json({
+          error: `Too many sign-in attempts. Please wait ${ipLimit.retryAfterSeconds}s and try again.`,
+          code: 'RATE_LIMITED',
+          retryAfterSeconds: ipLimit.retryAfterSeconds,
+        });
+        return;
+      }
+
       await ensureSeeded();
       const rawIdentifierInput = String(req.body?.identifier ?? req.body?.email ?? '');
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const rememberMe = req.body?.rememberMe !== false;
 
       if (!rawIdentifierInput.trim() || !password) {
         res.status(400).json({ error: 'Email, mobile number, or username and password are required.' });
         return;
+      }
+
+      if (rawIdentifierInput.trim().includes('@')) {
+        const zodLoginEmail = authEmailFieldSchema.safeParse({ email: rawIdentifierInput });
+        if (!zodLoginEmail.success) {
+          const parsedErr = extractEmailZodError(zodLoginEmail.error);
+          res.status(400).json({
+            error: parsedErr.error,
+            code: parsedErr.code,
+            field: 'identifier',
+          });
+          return;
+        }
       }
 
       const idCheck = validateLoginIdentifier(rawIdentifierInput);
@@ -1219,7 +1367,28 @@ async function startServer() {
         res.status(400).json({
           error: idCheck.error,
           code: idCheck.code,
-          field: idCheck.code === 'INVALID_EMAIL_CASE' ? 'email' : 'identifier',
+          field: 'identifier',
+        });
+        return;
+      }
+
+      const acctKey = `login:acct:${idCheck.normalized}`;
+      const ipAcctKey = `login:ip_acct:${ip}:${idCheck.normalized}`;
+      const acctLimit = checkRateLimit(acctKey, { windowMs: 15 * 60 * 1000, maxRequests: 15 });
+      const ipAcctLimit = checkRateLimit(ipAcctKey, { windowMs: 15 * 60 * 1000, maxRequests: 10 });
+      if (!acctLimit.allowed || !ipAcctLimit.allowed) {
+        const retryAfterSeconds = Math.max(acctLimit.retryAfterSeconds, ipAcctLimit.retryAfterSeconds);
+        applyRateLimitHeaders(res, retryAfterSeconds);
+        logAuthEvent('auth.login_locked', {
+          ip,
+          identifierKind: idCheck.kind,
+          identifier: maskIdentifierForLog(idCheck.normalized),
+          retryAfterSeconds,
+        });
+        res.status(429).json({
+          error: `Too many failed attempts. Please wait ${retryAfterSeconds}s before trying again.`,
+          code: 'ACCOUNT_LOCKED',
+          retryAfterSeconds,
         });
         return;
       }
@@ -1238,14 +1407,46 @@ async function startServer() {
           .limit(1),
       );
 
-      if (!userRow || !userRow.passwordHash || !verifySecret(password, userRow.passwordHash)) {
-        res.status(401).json({ error: 'Invalid email, mobile number, username, or password.' });
+      // Always execute a scrypt verification to prevent timing-based account enumeration
+      const passwordOk = userRow?.passwordHash
+        ? verifySecret(password, userRow.passwordHash)
+        : (verifySecret(password, DUMMY_PASSWORD_HASH), false);
+
+      if (!userRow || !passwordOk) {
+        const ipFail = recordAuthFailure(ipAcctKey, { freeAttempts: 5, baseLockMs: 30_000, maxLockMs: 15 * 60 * 1000 });
+        recordAuthFailure(acctKey, { freeAttempts: 8, baseLockMs: 30_000, maxLockMs: 15 * 60 * 1000 });
+        logAuthEvent('auth.login_failed', {
+          reason: !userRow ? 'not_found' : !userRow.passwordHash ? 'no_password_set' : 'invalid_password',
+          identifierKind: idCheck.kind,
+          identifier: maskIdentifierForLog(idCheck.normalized),
+          ip,
+          locked: ipFail.locked,
+          failures: ipFail.failures,
+        });
+        res.status(401).json({ error: 'Invalid email or password.' });
         return;
       }
 
       if (userRow.status === 'SUSPENDED') {
+        logAuthEvent('auth.login_blocked_suspended', { userId: userRow.id, ip });
         res.status(403).json({ error: 'Your account has been suspended. Please contact the administrator.' });
         return;
+      }
+
+      clearAuthFailures(acctKey);
+      clearAuthFailures(ipAcctKey);
+
+      // Transparently upgrade legacy scrypt hashes to current memory-hard format
+      if (userRow.passwordHash && isLegacyPasswordHash(userRow.passwordHash)) {
+        try {
+          const upgradedHash = hashSecret(password);
+          await db.transaction(async (tx) => {
+            await tx.update(users).set({ passwordHash: upgradedHash }).where(eq(users.id, userRow.id));
+            await tx.insert(passwordHistory).values({ userId: userRow.id, passwordHash: upgradedHash });
+          });
+        } catch (upgradeErr) {
+          console.warn('Password hash upgrade skipped:', upgradeErr instanceof Error ? upgradeErr.message : upgradeErr);
+        }
       }
 
       const sessionRole = userRow.role === 'ADMIN' ? ('ADMIN' as const) : ('PATIENT' as const);
@@ -1255,56 +1456,197 @@ async function startServer() {
         email: userRow.email,
         role: sessionRole,
       });
+      const refresh = signRefreshToken(
+        {
+          userId: userRow.id,
+          uid: userRow.uid,
+          email: userRow.email,
+          role: sessionRole,
+        },
+        rememberMe ? 24 * 7 : 24,
+      );
 
+      logAuthEvent('auth.login_success', {
+        userId: userRow.id,
+        role: sessionRole,
+        identifierKind: idCheck.kind,
+        ip,
+      });
       const fullUser = await fetchFullUser(userRow.id);
-      res.json({ token, user: fullUser });
+      res.json({ token, refreshToken: refresh.token, user: fullUser });
     } catch (error) {
-      console.error('Login failed:', error);
+      logAuthEvent('auth.login_error', {
+        ip,
+        message: error instanceof Error ? error.message : 'unknown_error',
+      });
       res.status(500).json({ error: 'Sign in failed. Please try again.' });
     }
   });
 
-  // Verify email address using single-use token
+  // Rotate short-lived access token using a valid single-use rotating refresh token
+  app.post('/api/auth/refresh', async (req, res) => {
+    const ip = getClientIp(req);
+    const limit = checkRateLimit(`refresh:ip:${ip}`, { windowMs: 60 * 1000, maxRequests: 30 });
+    if (!limit.allowed) {
+      applyRateLimitHeaders(res, limit.retryAfterSeconds);
+      res.status(429).json({ error: 'Too many refresh requests.', code: 'RATE_LIMITED' });
+      return;
+    }
+
+    try {
+      const rawRefresh = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
+      const payload = rawRefresh ? verifyRefreshToken(rawRefresh) : null;
+      if (!payload) {
+        res.status(401).json({ error: 'Invalid or expired refresh token.', code: 'REFRESH_INVALID' });
+        return;
+      }
+
+      const [dbUser, revoked] = await Promise.all([
+        withDbRetry(() =>
+          db
+            .select({ id: users.id, uid: users.uid, email: users.email, role: users.role, status: users.status })
+            .from(users)
+            .where(eq(users.id, payload.userId))
+            .limit(1),
+        ).then((rows) => rows[0]),
+        isTokenRevokedForUser(payload.userId, payload.iatMs),
+      ]);
+
+      if (!dbUser || dbUser.status === 'SUSPENDED' || revoked) {
+        res.status(401).json({ error: 'Session is no longer valid. Please sign in again.', code: 'SESSION_REVOKED' });
+        return;
+      }
+
+      // Single-use refresh token rotation check
+      const usedKey = getConsumedRefreshKey(payload.jti);
+      const inserted = await db
+        .insert(systemSettings)
+        .values({ key: usedKey, value: String(payload.exp), updatedAt: new Date() })
+        .onConflictDoNothing()
+        .returning({ key: systemSettings.key });
+
+      if (inserted.length === 0) {
+        // Possible replay of rotated refresh token — revoke all sessions for this user as a precaution
+        await revokeUserSessions(db, dbUser.id);
+        logAuthEvent('auth.refresh_replay_detected', { userId: dbUser.id, ip });
+        res.status(401).json({ error: 'Session token reuse detected. Please sign in again.', code: 'SESSION_REVOKED' });
+        return;
+      }
+
+      const role = dbUser.role === 'ADMIN' ? ('ADMIN' as const) : ('PATIENT' as const);
+      const nextAccess = signSessionToken({
+        userId: dbUser.id,
+        uid: dbUser.uid,
+        email: dbUser.email,
+        role,
+      });
+      const nextRefresh = signRefreshToken({
+        userId: dbUser.id,
+        uid: dbUser.uid,
+        email: dbUser.email,
+        role,
+      });
+
+      res.json({ token: nextAccess, refreshToken: nextRefresh.token });
+    } catch (error) {
+      console.error('Token refresh failed:', error instanceof Error ? error.message : error);
+      res.status(500).json({ error: 'Unable to refresh session.' });
+    }
+  });
+
+  // Server-side logout: revokes all active access & refresh tokens for the signed-in user
+  app.post('/api/auth/logout', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (req.auth?.userId) {
+        await revokeUserSessions(db, req.auth.userId);
+        logAuthEvent('auth.logout', { userId: req.auth.userId, ip: getClientIp(req) });
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Logout revocation failed:', error instanceof Error ? error.message : error);
+      res.status(500).json({ error: 'Unable to complete sign out.' });
+    }
+  });
+
+  // Verify email address using single-use token (atomic redemption with clear error codes)
   app.post('/api/auth/verify-email', async (req, res) => {
     try {
       const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
       if (!rawToken || rawToken.length < 16) {
-        res.status(400).json({ error: 'Invalid email verification link.' });
+        res.status(400).json({ error: 'Invalid email verification link.', code: 'TOKEN_MISSING' });
         return;
       }
       const tokenHash = hashToken(rawToken);
-      const [userRow] = await db
-        .select()
-        .from(users)
-        .where(eq(users.emailVerificationTokenHash, tokenHash))
-        .limit(1);
+      const [userRow] = await withDbRetry(() =>
+        db
+          .select({
+            id: users.id,
+            emailVerified: users.emailVerified,
+            emailVerificationExpiresAt: users.emailVerificationExpiresAt,
+          })
+          .from(users)
+          .where(eq(users.emailVerificationTokenHash, tokenHash))
+          .limit(1),
+      );
 
-      if (!userRow || !userRow.emailVerificationExpiresAt || userRow.emailVerificationExpiresAt.getTime() < Date.now()) {
-        res.status(400).json({ error: 'Verification link is invalid or has expired.' });
+      if (!userRow) {
+        res.status(400).json({
+          error: 'This verification link is invalid or has already been used.',
+          code: 'TOKEN_INVALID_OR_USED',
+        });
+        return;
+      }
+      if (!userRow.emailVerificationExpiresAt || userRow.emailVerificationExpiresAt.getTime() < Date.now()) {
+        res.status(400).json({
+          error: 'This verification link has expired. Request a new verification email.',
+          code: 'TOKEN_EXPIRED',
+        });
         return;
       }
 
-      await db
-        .update(users)
-        .set({
-          emailVerified: true,
-          emailVerificationTokenHash: null,
-          emailVerificationExpiresAt: null,
-        })
-        .where(eq(users.id, userRow.id));
+      const [updated] = await withDbRetry(() =>
+        db
+          .update(users)
+          .set({
+            emailVerified: true,
+            emailVerificationTokenHash: null,
+            emailVerificationExpiresAt: null,
+          })
+          .where(and(eq(users.id, userRow.id), eq(users.emailVerificationTokenHash, tokenHash)))
+          .returning({ id: users.id }),
+      );
+
+      if (!updated) {
+        res.status(400).json({
+          error: 'This verification link has already been used.',
+          code: 'TOKEN_INVALID_OR_USED',
+        });
+        return;
+      }
 
       res.json({ verified: true, message: 'Email verified successfully.' });
     } catch (error) {
       console.error('Email verification failed:', error);
-      res.status(500).json({ error: 'Unable to verify email right now.' });
+      res.status(500).json({ error: 'Unable to verify email right now.', code: 'VERIFY_ERROR' });
     }
   });
 
-  // Resend verification email link for logged-in user
+  // Resend verification email link for logged-in user (60s cooldown)
   app.post('/api/auth/resend-verification', requireAuth, requireRegistered, async (req: AuthRequest, res) => {
     try {
       const userId = req.auth!.userId!;
-      const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+      const cooldownKey = `verify_email:${userId}`;
+      const waitSec = getCooldownRemainingSeconds(cooldownKey);
+      if (waitSec > 0) {
+        res.status(429).json({
+          error: `Please wait ${waitSec} seconds before requesting another verification link.`,
+          code: 'COOLDOWN_ACTIVE',
+          retryAfterSeconds: waitSec,
+        });
+        return;
+      }
+
+      const [userRow] = await withDbRetry(() => db.select().from(users).where(eq(users.id, userId)).limit(1));
       if (!userRow) {
         res.status(404).json({ error: 'Account not found.' });
         return;
@@ -1314,13 +1656,16 @@ async function startServer() {
         return;
       }
       const rawVerifyToken = crypto.randomBytes(24).toString('hex');
-      await db
-        .update(users)
-        .set({
-          emailVerificationTokenHash: hashToken(rawVerifyToken),
-          emailVerificationExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        })
-        .where(eq(users.id, userId));
+      await withDbRetry(() =>
+        db
+          .update(users)
+          .set({
+            emailVerificationTokenHash: hashToken(rawVerifyToken),
+            emailVerificationExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+          })
+          .where(eq(users.id, userId)),
+      );
+      setCooldown(cooldownKey, 60);
 
       const verifyUrl = `${getAppBaseUrl(req)}/?verifyEmailToken=${encodeURIComponent(rawVerifyToken)}`;
       const emailResult = await sendEmailViaResend(
@@ -1331,11 +1676,15 @@ async function startServer() {
       res.json({
         sent: true,
         delivery: emailResult.ok ? 'email' : 'preview',
-        verificationPreviewUrl: emailResult.ok ? undefined : verifyUrl,
+        reason: emailResult.ok ? undefined : emailResult.reason,
+        retryAfterSeconds: 60,
+        verificationPreviewUrl: emailResult.ok || isProduction ? undefined : verifyUrl,
         message: emailResult.ok
           ? 'Verification link sent to your email address.'
           : emailResult.reason === 'not_configured'
-            ? 'Email delivery is not configured here. Use the verification link below to verify your email now.'
+            ? isProduction
+              ? 'Email delivery is currently unavailable. Please contact support.'
+              : 'Email delivery is not configured here. Use the verification link below to verify your email now.'
             : emailResult.reason === 'sandbox_restricted'
               ? 'Resend is in testing mode (only sends to your verified Resend account email until a domain is verified at resend.com/domains). Use the verification link below now.'
               : 'Email delivery failed (check server logs for details). Use the verification link below to verify your email now.',
@@ -1346,29 +1695,51 @@ async function startServer() {
     }
   });
 
-  // Request Phone OTP (real Twilio SMS when configured, honest sandbox state otherwise)
+  // Request Phone OTP (real Twilio SMS when configured, honest sandbox fallback in non-production)
   app.post('/api/auth/otp/request', async (req, res) => {
     try {
-      const phone = normalizePhone(req.body?.phone);
+      const phone = normalizeOtpPhone(req.body?.phone);
       const role = 'PATIENT' as const;
 
-      if (!phone || phone.length < 8) {
-        res.status(400).json({ error: 'Enter a valid phone number including country code.' });
+      if (!phone || phone.replace(/\D/g, '').length < 10) {
+        res.status(400).json({
+          error: 'Enter a valid phone number including country code (e.g., +91 9876543210).',
+          code: 'OTP_INVALID_PHONE',
+          field: 'phone',
+        });
         return;
       }
 
-      const code = String(crypto.randomInt(100000, 999999));
+      const cooldownKey = `otp_sms:${phone}`;
+      const waitSec = getCooldownRemainingSeconds(cooldownKey);
+      if (waitSec > 0) {
+        res.status(429).json({
+          error: `Please wait ${waitSec} seconds before requesting a new OTP.`,
+          code: 'COOLDOWN_ACTIVE',
+          retryAfterSeconds: waitSec,
+        });
+        return;
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
       const codeHash = hashSecret(code);
       const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
 
       await withDbRetry(() =>
-        db.insert(otpChallenges).values({
-          phone,
-          codeHash,
-          role,
-          expiresAt,
+        db.transaction(async (tx) => {
+          await tx
+            .update(otpChallenges)
+            .set({ consumed: true })
+            .where(and(eq(otpChallenges.phone, phone), eq(otpChallenges.consumed, false)));
+          await tx.insert(otpChallenges).values({
+            phone,
+            codeHash,
+            role,
+            expiresAt,
+          });
         }),
       );
+      setCooldown(cooldownKey, 30);
 
       const twilioSid = process.env['TWILIO_ACCOUNT_SID']?.trim();
       const twilioToken = process.env['TWILIO_AUTH_TOKEN']?.trim();
@@ -1400,9 +1771,15 @@ async function startServer() {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
             body: params.toString(),
+            signal: AbortSignal.timeout(10_000),
           });
           if (smsRes.ok) {
-            res.json({ sent: true, delivery: 'sms', message: 'Verification code sent via SMS.' });
+            res.json({
+              sent: true,
+              delivery: 'sms',
+              retryAfterSeconds: 30,
+              message: 'Verification code sent via SMS.',
+            });
             return;
           }
           const errBody = await smsRes.json().catch(() => ({})) as { code?: number; message?: string };
@@ -1410,11 +1787,19 @@ async function startServer() {
           const isTrialRestriction = twilioCode === 572002 || twilioCode === 21608;
           if (isTrialRestriction) {
             console.warn(
-              `Twilio trial restriction (${smsRes.status} ${twilioCode}): falling back to sandbox OTP for ${phone}.`,
+              `[Twilio] Trial restriction (${smsRes.status} ${twilioCode}): fallback triggered for ${phone.slice(0, 4)}***${phone.slice(-2)}.`,
             );
+            if (isProduction) {
+              res.status(503).json({
+                error: 'SMS delivery is restricted by Twilio trial limits for this number.',
+                code: 'SMS_TRIAL_RESTRICTED',
+              });
+              return;
+            }
             res.json({
               sent: true,
               delivery: 'sandbox',
+              retryAfterSeconds: 30,
               sandboxCode: code,
               message:
                 twilioCode === 572002
@@ -1423,82 +1808,147 @@ async function startServer() {
             });
             return;
           }
-          console.error('Twilio SMS dispatch failed:', smsRes.status, twilioCode ?? '');
+          console.error('[Twilio] SMS dispatch failed:', smsRes.status, twilioCode ?? '');
           const reason = twilioCode ? `Twilio error ${twilioCode}` : `HTTP ${smsRes.status}`;
+          if (isProduction) {
+            res.status(502).json({
+              error: `SMS delivery failed (${reason}). Please try again shortly.`,
+              code: 'SMS_PROVIDER_ERROR',
+            });
+            return;
+          }
+          const safeDetail = twilioCode === 20003
+            ? 'authentication failed — check TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN'
+            : (errBody.message ? errBody.message.replace(/AC[0-9a-fA-F]{32}/g, 'AC***') : '');
           res.json({
             sent: true,
             delivery: 'sandbox',
+            retryAfterSeconds: 30,
             sandboxCode: code,
-            message: `SMS delivery could not reach ${phone} (${reason}${errBody.message ? `: ${errBody.message}` : ''}). Use the preview code below to verify your sign-in.`,
+            message: `SMS delivery could not reach ${phone} (${reason}${safeDetail ? `: ${safeDetail}` : ''}). Use the preview code below to verify your sign-in.`,
           });
           return;
         } catch (smsErr) {
-          console.error('Twilio network error:', smsErr);
+          console.error('[Twilio] Network/timeout error:', smsErr instanceof Error ? smsErr.message : smsErr);
+          if (isProduction) {
+            res.status(504).json({
+              error: 'SMS gateway timed out. Please try again.',
+              code: 'SMS_TIMEOUT',
+            });
+            return;
+          }
           res.json({
             sent: true,
             delivery: 'sandbox',
+            retryAfterSeconds: 30,
             sandboxCode: code,
-            message: `Could not reach SMS provider. Use the preview verification code below to verify your sign-in.`,
+            message: 'Could not reach SMS provider. Use the preview verification code below to verify your sign-in.',
           });
           return;
         }
       }
 
+      if (isProduction) {
+        res.status(503).json({
+          error: 'SMS gateway is not configured in this environment.',
+          code: 'SMS_NOT_CONFIGURED',
+        });
+        return;
+      }
+
       res.json({
         sent: true,
         delivery: 'sandbox',
+        retryAfterSeconds: 30,
         sandboxCode: code,
         message:
           'SMS gateway is not configured in this environment. Use the preview verification code below to test sign-in (configure TWILIO_* in .env for live SMS).',
       });
     } catch (error) {
       console.error('OTP request failed:', error);
-      res.status(500).json({ error: 'Could not process OTP request.' });
+      res.status(500).json({ error: 'Could not process OTP request.', code: 'OTP_REQUEST_FAILED' });
     }
   });
 
-  // Verify Phone OTP (matches exact normalized phone or last 10 digits; supports new-user onboarding)
+  // Verify Phone OTP (consistent E.164 normalization, atomic consumption, structured error codes)
   app.post('/api/auth/otp/verify', async (req, res) => {
     try {
       await ensureSeeded();
-      const phone = normalizePhone(req.body?.phone);
-      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      const phone = normalizeOtpPhone(req.body?.phone);
+      const code = typeof req.body?.code === 'string' ? req.body.code.replace(/\D/g, '') : '';
 
       if (!phone || code.length !== 6) {
-        res.status(400).json({ error: 'Enter your phone number and 6-digit verification code.' });
+        res.status(400).json({
+          error: 'Enter your phone number and 6-digit verification code.',
+          code: 'OTP_INVALID_INPUT',
+        });
         return;
       }
 
-      const [challenge] = await db
-        .select()
-        .from(otpChallenges)
-        .where(and(eq(otpChallenges.phone, phone), eq(otpChallenges.consumed, false)))
-        .orderBy(desc(otpChallenges.createdAt))
-        .limit(1);
+      const [challenge] = await withDbRetry(() =>
+        db
+          .select()
+          .from(otpChallenges)
+          .where(and(eq(otpChallenges.phone, phone), eq(otpChallenges.consumed, false)))
+          .orderBy(desc(otpChallenges.createdAt))
+          .limit(1),
+      );
 
-      if (!challenge || challenge.expiresAt.getTime() < Date.now()) {
-        res.status(401).json({ error: 'Verification code expired or not found. Click Send OTP to request a new code.' });
+      if (!challenge) {
+        res.status(401).json({
+          error: 'Verification code not found or already used. Click Send OTP to request a new code.',
+          code: 'OTP_NOT_FOUND',
+        });
+        return;
+      }
+
+      if (challenge.expiresAt.getTime() < Date.now()) {
+        res.status(401).json({
+          error: 'Verification code has expired. Click Send OTP to request a new code.',
+          code: 'OTP_EXPIRED',
+        });
         return;
       }
 
       if (challenge.attempts >= 5) {
-        res.status(429).json({ error: 'Too many invalid attempts. Request a new code.' });
+        res.status(429).json({
+          error: 'Too many invalid attempts. Request a new code.',
+          code: 'OTP_MAX_ATTEMPTS',
+        });
         return;
       }
 
       if (!verifySecret(code, challenge.codeHash)) {
+        const nextAttempts = challenge.attempts + 1;
         await db
           .update(otpChallenges)
-          .set({ attempts: challenge.attempts + 1 })
+          .set({ attempts: nextAttempts })
           .where(eq(otpChallenges.id, challenge.id));
-        res.status(401).json({ error: 'Incorrect verification code. Please check the 6 digits and try again.' });
+        const attemptsRemaining = Math.max(0, 5 - nextAttempts);
+        res.status(401).json({
+          error:
+            attemptsRemaining > 0
+              ? `Incorrect verification code. ${attemptsRemaining} attempt${attemptsRemaining === 1 ? '' : 's'} remaining.`
+              : 'Too many invalid attempts. Please request a new code.',
+          code: attemptsRemaining > 0 ? 'OTP_INCORRECT' : 'OTP_MAX_ATTEMPTS',
+          attemptsRemaining,
+        });
         return;
       }
 
-      await db
+      const [consumedRow] = await db
         .update(otpChallenges)
         .set({ consumed: true })
-        .where(eq(otpChallenges.id, challenge.id));
+        .where(and(eq(otpChallenges.id, challenge.id), eq(otpChallenges.consumed, false)))
+        .returning({ id: otpChallenges.id });
+
+      if (!consumedRow) {
+        res.status(401).json({
+          error: 'This verification code has already been used. Request a new code.',
+          code: 'OTP_NOT_FOUND',
+        });
+        return;
+      }
 
       const phoneDigits = phone.replace(/\D/g, '');
       const last10 = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
@@ -1537,7 +1987,7 @@ async function startServer() {
       res.json({ needsOnboarding: false, token, user: fullUser });
     } catch (error) {
       console.error('OTP verify failed:', error);
-      res.status(500).json({ error: 'Could not verify code.' });
+      res.status(500).json({ error: 'Could not verify code.', code: 'OTP_VERIFY_FAILED' });
     }
   });
 
@@ -1550,32 +2000,38 @@ async function startServer() {
       const verified = verifyPhoneVerifyToken(verifyToken);
 
       if (!verified) {
-        res.status(401).json({ error: 'Phone verification expired. Please request a new OTP.' });
+        res.status(401).json({
+          error: 'Phone verification expired. Please request a new OTP.',
+          code: 'PHONE_VERIFY_EXPIRED',
+        });
         return;
       }
 
       const name = typeof body.name === 'string' ? body.name.trim() : '';
-      const email = normalizeEmail(body.email);
+      const emailCheck = validateEmailStrict(body.email);
       const role = 'PATIENT' as const;
 
       if (!name || name.length < 2) {
-        res.status(400).json({ error: 'Please enter your full name.' });
+        res.status(400).json({ error: 'Please enter your full name.', field: 'name' });
         return;
       }
-      if (!email || !email.includes('@')) {
-        res.status(400).json({ error: 'Please enter a valid email address.' });
+      if (!emailCheck.valid) {
+        res.status(400).json({ error: emailCheck.error, code: emailCheck.code, field: 'email' });
         return;
       }
+      const email = emailCheck.normalized;
 
       const [existingEmail] = await db
         .select({ id: users.id })
         .from(users)
-        .where(eq(users.email, email))
+        .where(sql`lower(${users.email}) = ${email}`)
         .limit(1);
 
       if (existingEmail) {
         res.status(409).json({
           error: 'An account with this email already exists. Please sign in with Email & Password or Google.',
+          code: 'EMAIL_EXISTS',
+          field: 'email',
         });
         return;
       }
@@ -1641,6 +2097,16 @@ async function startServer() {
       const fullUser = await fetchFullUser(newUser.id);
       res.status(201).json({ token, user: fullUser });
     } catch (error) {
+      const pgCode = (error as { code?: string; cause?: { code?: string } })?.code
+        || (error as { cause?: { code?: string } })?.cause?.code;
+      if (pgCode === '23505') {
+        res.status(409).json({
+          error: 'An account with this email already exists. Please sign in with Email & Password or Google.',
+          code: 'EMAIL_EXISTS',
+          field: 'email',
+        });
+        return;
+      }
       console.error('OTP signup completion failed:', error);
       res.status(500).json({ error: 'Unable to complete phone sign-up.' });
     }
@@ -1744,7 +2210,7 @@ async function startServer() {
         usernameVal = uCheck.normalized;
         usernameLowerVal = uCheck.lower;
       }
-      const email = req.auth.email;
+      const email = req.auth.email.trim().toLowerCase();
 
       if (!email) {
         res.status(400).json({ error: 'Signed-in Google account must provide an email.' });
@@ -1752,48 +2218,60 @@ async function startServer() {
       }
 
       // Check if an account with the same email already exists (link Firebase UID)
-      const [existingByEmail] = await db
-        .select()
-        .from(users)
-        .where(eq(users.email, email.toLowerCase()))
-        .limit(1);
+      const [existingByEmail] = await withDbRetry(() =>
+        db
+          .select()
+          .from(users)
+          .where(sql`lower(${users.email}) = ${email}`)
+          .limit(1),
+      );
 
       if (existingByEmail) {
-        await db
-          .update(users)
-          .set({ uid: req.auth.uid, emailVerified: true })
-          .where(eq(users.id, existingByEmail.id));
+        if (existingByEmail.status === 'SUSPENDED') {
+          res.status(403).json({ error: 'Your account has been suspended. Please contact the administrator.' });
+          return;
+        }
+        await withDbRetry(() =>
+          db
+            .update(users)
+            .set({ uid: req.auth!.uid, emailVerified: true })
+            .where(eq(users.id, existingByEmail.id)),
+        );
         const fullUser = await fetchFullUser(existingByEmail.id);
         res.json({ user: fullUser });
         return;
       }
 
-      const [created] = await db
-        .insert(users)
-        .values({
-          uid: req.auth.uid,
-          email: email.toLowerCase(),
-          username: usernameVal,
-          usernameLower: usernameLowerVal,
-          phone,
-          name,
-          role,
-          status: 'ACTIVE',
-          emailVerified: true,
-        })
-        .returning({ id: users.id });
+      const [created] = await withDbRetry(() =>
+        db
+          .insert(users)
+          .values({
+            uid: req.auth!.uid,
+            email,
+            username: usernameVal,
+            usernameLower: usernameLowerVal,
+            phone,
+            name,
+            role,
+            status: 'ACTIVE',
+            emailVerified: true,
+          })
+          .returning({ id: users.id }),
+      );
 
       const preferredLanguage = ['en', 'hi', 'kn'].includes(body.preferredLanguage) ? body.preferredLanguage : 'en';
 
-      await db.insert(patientProfiles).values({
-        userId: created.id,
-        age: ageCheck.value,
-        bloodGroup: typeof body.bloodGroup === 'string' && body.bloodGroup.trim() ? body.bloodGroup.trim() : null,
-        emergencyContact: onboardEmergency,
-        allergies: typeof body.allergies === 'string' && body.allergies.trim() ? body.allergies.trim() : null,
-        preferredLanguage,
-        dashboardTemplate: 'clinical',
-      });
+      await withDbRetry(() =>
+        db.insert(patientProfiles).values({
+          userId: created.id,
+          age: ageCheck.value,
+          bloodGroup: typeof body.bloodGroup === 'string' && body.bloodGroup.trim() ? body.bloodGroup.trim() : null,
+          emergencyContact: onboardEmergency,
+          allergies: typeof body.allergies === 'string' && body.allergies.trim() ? body.allergies.trim() : null,
+          preferredLanguage,
+          dashboardTemplate: 'clinical',
+        }),
+      );
 
       const fullUser = await fetchFullUser(created.id);
       res.status(201).json({ user: fullUser });
@@ -1994,106 +2472,165 @@ async function startServer() {
 
   // Forgot Password: single-use expiring reset token stored hashed in password_reset_tokens
   app.post('/api/auth/forgot-password', async (req, res) => {
+    const ip = getClientIp(req);
+    const ipLimit = checkRateLimit(`forgot:ip:${ip}`, { windowMs: 15 * 60 * 1000, maxRequests: 10 });
+    if (!ipLimit.allowed) {
+      applyRateLimitHeaders(res, ipLimit.retryAfterSeconds);
+      res.status(429).json({
+        error: `Too many password reset requests. Please wait ${ipLimit.retryAfterSeconds}s and try again.`,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: ipLimit.retryAfterSeconds,
+      });
+      return;
+    }
+
     try {
-      const emailCheck = validateEmailStrict(req.body?.email);
-      if (!emailCheck.valid) {
-        res.status(400).json({ error: emailCheck.error, code: emailCheck.code, field: 'email' });
+      const parsedForgot = forgotPasswordBodySchema.safeParse({ email: typeof req.body?.email === 'string' ? req.body.email : '' });
+      if (!parsedForgot.success) {
+        const parsedErr = extractEmailZodError(parsedForgot.error);
+        res.status(400).json({ error: parsedErr.error, code: parsedErr.code, field: 'email' });
         return;
       }
+      const normalizedEmail = parsedForgot.data.email;
 
-      const [userRow] = await db
-        .select({ id: users.id, name: users.name, email: users.email, status: users.status })
-        .from(users)
-        .where(eq(users.email, emailCheck.normalized))
-        .limit(1);
+      const cooldownKey = `forgot_pw:${normalizedEmail}`;
+      const waitSec = getCooldownRemainingSeconds(cooldownKey);
+      if (waitSec > 0) {
+        applyRateLimitHeaders(res, waitSec);
+        res.status(429).json({
+          error: `Please wait ${waitSec}s before requesting another password reset link.`,
+          code: 'COOLDOWN_ACTIVE',
+          retryAfterSeconds: waitSec,
+        });
+        return;
+      }
+      setCooldown(cooldownKey, 60);
 
-      const genericMessage =
-        'If an account matches that email, a single-use password reset link has been generated (valid for 30 minutes).';
+      // Always return the same neutral message regardless of account existence to prevent enumeration
+      const neutralMessage =
+        'If an account matches that email address, we have sent instructions to reset the password (link valid for 30 minutes).';
+
+      const [userRow] = await withDbRetry(() =>
+        db
+          .select({ id: users.id, name: users.name, email: users.email, status: users.status })
+          .from(users)
+          .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+          .limit(1),
+      );
 
       if (!userRow || userRow.status === 'SUSPENDED') {
-        res.json({ sent: true, delivery: 'generic', message: genericMessage });
+        logAuthEvent('auth.forgot_password_accepted', {
+          ip,
+          email: maskIdentifierForLog(normalizedEmail),
+          matched: false,
+        });
+        res.json({ sent: true, delivery: 'accepted', retryAfterSeconds: 60, message: neutralMessage });
         return;
       }
 
       // Invalidate any previous unused tokens for this user
-      await db
-        .update(passwordResetTokens)
-        .set({ usedAt: new Date() })
-        .where(and(eq(passwordResetTokens.userId, userRow.id), isNull(passwordResetTokens.usedAt)));
+      await withDbRetry(() =>
+        db
+          .update(passwordResetTokens)
+          .set({ usedAt: new Date() })
+          .where(and(eq(passwordResetTokens.userId, userRow.id), isNull(passwordResetTokens.usedAt))),
+      );
 
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashToken(rawToken);
       const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
 
-      await db.insert(passwordResetTokens).values({
-        userId: userRow.id,
-        tokenHash,
-        expiresAt,
-      });
+      await withDbRetry(() =>
+        db.insert(passwordResetTokens).values({
+          userId: userRow.id,
+          tokenHash,
+          expiresAt,
+        }),
+      );
 
-      const resetUrl = `${getAppBaseUrl(req)}/?resetToken=${encodeURIComponent(rawToken)}`;
+      const resetUrl = `${getAppBaseUrl(req)}/reset-password?token=${encodeURIComponent(rawToken)}`;
       const emailResult = await sendEmailViaResend(
         userRow.email,
         'Reset your MediBridge password',
         `<p>Hello ${escapeHtml(userRow.name)},</p><p>Click the single-use link below to reset your password. It expires in 30 minutes.</p><p><a href="${resetUrl}">Reset Password</a></p><p>If you did not request this, you can safely ignore this email.</p>`,
       );
 
-      if (emailResult.ok) {
+      logAuthEvent('auth.forgot_password_accepted', {
+        ip,
+        userId: userRow.id,
+        matched: true,
+        emailSent: emailResult.ok,
+        emailReason: emailResult.reason ?? null,
+      });
+
+      if (emailResult.ok || isProduction) {
         res.json({
           sent: true,
-          delivery: 'email',
-          message: 'A single-use password reset link has been sent to your email address (valid for 30 minutes).',
+          delivery: 'accepted',
+          retryAfterSeconds: 60,
+          message: neutralMessage,
         });
         return;
       }
 
-      const fallbackMessage =
-        emailResult.reason === 'not_configured'
-          ? 'Email delivery (RESEND_API_KEY) is not configured in this preview environment. Use the single-use reset link below (expires in 30 minutes).'
-          : emailResult.reason === 'sandbox_restricted'
-            ? 'Resend is in testing mode and can only send emails to your verified Resend account email until you verify a domain at resend.com/domains. Use the single-use reset link below (expires in 30 minutes).'
-            : 'Email delivery failed (check server logs for Resend error details). Use the single-use reset link below (expires in 30 minutes).';
-
+      // Non-production preview fallback only when email provider is unconfigured or sandbox-restricted
       res.json({
         sent: true,
         delivery: 'preview',
-        resetPreviewUrl: isProduction ? undefined : resetUrl,
-        resetTokenPreview: isProduction ? undefined : rawToken,
-        message: isProduction ? genericMessage : fallbackMessage,
+        reason: emailResult.reason,
+        retryAfterSeconds: 60,
+        resetPreviewUrl: resetUrl,
+        resetTokenPreview: rawToken,
+        message: neutralMessage,
       });
     } catch (error) {
-      console.error('Forgot password error:', error);
+      console.error('Forgot password error:', error instanceof Error ? error.message : error);
       res.status(500).json({ error: 'Unable to initiate password reset right now.' });
     }
   });
 
-  // Reset Password using single-use expiring token
+  // Reset Password using single-use expiring token (atomically revokes token + all old sessions)
   app.post('/api/auth/reset-password', async (req, res) => {
+    const ip = getClientIp(req);
+    const limit = checkRateLimit(`reset:ip:${ip}`, { windowMs: 15 * 60 * 1000, maxRequests: 15 });
+    if (!limit.allowed) {
+      applyRateLimitHeaders(res, limit.retryAfterSeconds);
+      res.status(429).json({
+        error: `Too many password reset attempts. Please wait ${limit.retryAfterSeconds}s and try again.`,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: limit.retryAfterSeconds,
+      });
+      return;
+    }
+
     try {
       const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
       const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
       if (!rawToken || rawToken.length < 16) {
-        res.status(400).json({ error: 'Invalid or missing password reset token.' });
+        res.status(400).json({ error: 'Invalid or missing password reset token.', code: 'TOKEN_INVALID' });
         return;
       }
       const pwCheck = validatePasswordPolicy(newPassword);
       if (!pwCheck.valid) {
-        res.status(400).json({ error: pwCheck.error });
+        res.status(400).json({ error: pwCheck.error, field: 'newPassword' });
         return;
       }
 
       const tokenHash = hashToken(rawToken);
       const outcome = await db.transaction(async (tx) => {
+        const now = new Date();
         const [tokenRow] = await tx
           .select()
           .from(passwordResetTokens)
           .where(eq(passwordResetTokens.tokenHash, tokenHash))
           .limit(1);
 
-        if (!tokenRow) return { ok: false as const, error: 'Reset link is invalid.' };
-        if (tokenRow.usedAt) return { ok: false as const, error: 'This reset link has already been used. Request a new link.' };
-        if (tokenRow.expiresAt.getTime() < Date.now()) {
-          return { ok: false as const, error: 'This reset link has expired. Request a new link.' };
+        if (!tokenRow) return { ok: false as const, error: 'Reset link is invalid or has expired.', code: 'TOKEN_INVALID' as const };
+        if (tokenRow.usedAt) {
+          return { ok: false as const, error: 'This reset link has already been used. Request a new link.', code: 'TOKEN_USED' as const };
+        }
+        if (tokenRow.expiresAt.getTime() < now.getTime()) {
+          return { ok: false as const, error: 'This reset link has expired. Request a new link.', code: 'TOKEN_EXPIRED' as const };
         }
 
         const [targetUser] = await tx
@@ -2102,40 +2639,64 @@ async function startServer() {
           .where(eq(users.id, tokenRow.userId))
           .limit(1);
 
-        if (!targetUser) return { ok: false as const, error: 'Account not found.', code: 'NOT_FOUND' as const };
+        if (!targetUser) return { ok: false as const, error: 'Reset link is invalid or has expired.', code: 'TOKEN_INVALID' as const };
 
         const reused = await isPasswordReused(tx, tokenRow.userId, newPassword, targetUser.passwordHash);
         if (reused) {
           return { ok: false as const, error: PASSWORD_REUSED_ERROR, code: 'PASSWORD_REUSED' as const };
         }
 
+        // Atomically claim the token so concurrent requests cannot redeem it twice
+        const consumed = await tx
+          .update(passwordResetTokens)
+          .set({ usedAt: now })
+          .where(
+            and(
+              eq(passwordResetTokens.id, tokenRow.id),
+              isNull(passwordResetTokens.usedAt),
+              gt(passwordResetTokens.expiresAt, now),
+            ),
+          )
+          .returning({ id: passwordResetTokens.id });
+
+        if (consumed.length === 0) {
+          return { ok: false as const, error: 'This reset link has already been used or expired.', code: 'TOKEN_USED' as const };
+        }
+
+        // Invalidate any sibling unused reset tokens for this account
+        await tx
+          .update(passwordResetTokens)
+          .set({ usedAt: now })
+          .where(and(eq(passwordResetTokens.userId, tokenRow.userId), isNull(passwordResetTokens.usedAt)));
+
         const nextHash = hashSecret(newPassword);
         await ensureHashInPasswordHistory(tx, tokenRow.userId, targetUser.passwordHash);
         await tx.insert(passwordHistory).values({ userId: tokenRow.userId, passwordHash: nextHash });
         await tx
-          .update(passwordResetTokens)
-          .set({ usedAt: new Date() })
-          .where(eq(passwordResetTokens.id, tokenRow.id));
-        await tx
           .update(users)
           .set({ passwordHash: nextHash })
           .where(eq(users.id, tokenRow.userId));
-        return { ok: true as const };
+
+        // Revoke all previously issued sessions & refresh tokens for this user
+        await revokeUserSessions(tx, tokenRow.userId);
+        return { ok: true as const, userId: tokenRow.userId };
       });
 
       if (!outcome.ok) {
+        logAuthEvent('auth.reset_password_failed', { ip, code: outcome.code });
         res.status(400).json({ error: outcome.error, code: outcome.code, field: outcome.code === 'PASSWORD_REUSED' ? 'newPassword' : undefined });
         return;
       }
 
-      res.json({ reset: true, message: 'Password updated successfully. You can now sign in with your new password.' });
+      logAuthEvent('auth.reset_password_success', { ip, userId: outcome.userId });
+      res.json({ reset: true, message: 'Password updated successfully. All prior sessions have been signed out — please sign in with your new password.' });
     } catch (error) {
-      console.error('Reset password error:', error);
+      console.error('Reset password error:', error instanceof Error ? error.message : error);
       res.status(500).json({ error: 'Unable to reset password right now.' });
     }
   });
 
-  // Change Password for authenticated users
+  // Change Password for authenticated users (revokes old sessions and returns a fresh session pair)
   app.post('/api/auth/change-password', requireAuth, requireRegistered, async (req: AuthRequest, res) => {
     try {
       const userId = req.auth!.userId!;
@@ -2194,15 +2755,33 @@ async function startServer() {
           .update(users)
           .set({ passwordHash: nextHash })
           .where(eq(users.id, userId));
+        await revokeUserSessions(tx, userId);
       });
 
+      const sessionRole = userRow.role === 'ADMIN' ? ('ADMIN' as const) : ('PATIENT' as const);
+      const token = signSessionToken({
+        userId: userRow.id,
+        uid: userRow.uid,
+        email: userRow.email,
+        role: sessionRole,
+      });
+      const refresh = signRefreshToken({
+        userId: userRow.id,
+        uid: userRow.uid,
+        email: userRow.email,
+        role: sessionRole,
+      });
+
+      logAuthEvent('auth.change_password_success', { userId, ip: getClientIp(req) });
       res.json({
         changed: true,
         hasPassword: true,
+        token,
+        refreshToken: refresh.token,
         message: hadPassword ? 'Password changed successfully.' : 'Password set successfully.',
       });
     } catch (error) {
-      console.error('Change password failed:', error);
+      console.error('Change password failed:', error instanceof Error ? error.message : error);
       res.status(500).json({ error: 'Unable to change password right now.' });
     }
   });
@@ -3456,12 +4035,18 @@ async function startServer() {
       }
 
       const name = typeof req.body?.name === 'string' && req.body.name.trim().length >= 2 ? req.body.name.trim() : 'MediBridge Admin';
+      const zodAdminEmail = authEmailFieldSchema.safeParse({ email: typeof req.body?.email === 'string' ? req.body.email : '' });
+      if (!zodAdminEmail.success) {
+        const parsedErr = extractEmailZodError(zodAdminEmail.error);
+        res.status(400).json({ error: parsedErr.error, code: parsedErr.code, field: 'email' });
+        return;
+      }
       const emailCheck = validateEmailStrict(req.body?.email);
       const usernameCheck = validateUsername(req.body?.username || 'admin');
       const pwCheck = validatePasswordPolicy(req.body?.password);
 
       if (!emailCheck.valid) {
-        res.status(400).json({ error: emailCheck.error });
+        res.status(400).json({ error: emailCheck.error, code: emailCheck.code, field: 'email' });
         return;
       }
       if (!usernameCheck.valid) {
@@ -3532,8 +4117,14 @@ async function startServer() {
         email: created.email,
         role: 'ADMIN',
       });
+      const refresh = signRefreshToken({
+        userId: created.id,
+        uid: created.uid,
+        email: created.email,
+        role: 'ADMIN',
+      });
       const fullUser = await fetchFullUser(created.id);
-      res.status(201).json({ token, user: fullUser });
+      res.status(201).json({ token, refreshToken: refresh.token, user: fullUser });
     } catch (error) {
       if (error instanceof Error && error.message === 'ADMIN_ALREADY_EXISTS') {
         res.status(409).json({ error: 'Administrator setup has already been completed.' });
@@ -3552,9 +4143,23 @@ async function startServer() {
     }
   });
 
-  // Server-verified Admin Login (supports ADMIN_PASSWORD env override or DB ADMIN scrypt hash)
+  // Server-verified Admin Login (rate-limited, timing-safe, supports ADMIN_PASSWORD env override or DB ADMIN scrypt hash)
   app.post('/api/admin/login', async (req, res) => {
+    const ip = getClientIp(req);
+    const adminLimitKey = `admin_login:ip:${ip}`;
     try {
+      const ipLimit = checkRateLimit(adminLimitKey, { windowMs: 15 * 60 * 1000, maxRequests: 15 });
+      if (!ipLimit.allowed) {
+        applyRateLimitHeaders(res, ipLimit.retryAfterSeconds);
+        logAuthEvent('auth.admin_login_locked', { ip, retryAfterSeconds: ipLimit.retryAfterSeconds });
+        res.status(429).json({
+          error: `Too many administrator sign-in attempts. Please wait ${ipLimit.retryAfterSeconds}s.`,
+          code: 'RATE_LIMITED',
+          retryAfterSeconds: ipLimit.retryAfterSeconds,
+        });
+        return;
+      }
+
       await ensureSeeded();
       const rawIdentifier = String(req.body?.email ?? req.body?.identifier ?? '').trim().toLowerCase();
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -3563,17 +4168,27 @@ async function startServer() {
         res.status(400).json({ error: 'Administrator password is required.' });
         return;
       }
+      if (rawIdentifier.includes('@')) {
+        const zodAdminLogin = authEmailFieldSchema.safeParse({ email: rawIdentifier });
+        if (!zodAdminLogin.success) {
+          const parsedErr = extractEmailZodError(zodAdminLogin.error);
+          res.status(400).json({ error: parsedErr.error, code: parsedErr.code, field: 'email' });
+          return;
+        }
+      }
 
       const envPassword = process.env['ADMIN_PASSWORD']?.trim();
       const envEmail = process.env['ADMIN_EMAIL']?.trim().toLowerCase() || 'admin@medibridge.local';
 
       // Path 1: Environment-configured admin password (checked via timing-safe comparison)
       if (envPassword && timingSafeCompareText(password, envPassword)) {
-        if (rawIdentifier && rawIdentifier !== envEmail && !rawIdentifier.startsWith('admin')) {
-          res.status(403).json({ error: 'Invalid administrator credentials.' });
+        if (rawIdentifier && rawIdentifier !== envEmail && rawIdentifier !== 'admin') {
+          recordAuthFailure(adminLimitKey, { freeAttempts: 5, baseLockMs: 60_000, maxLockMs: 30 * 60 * 1000 });
+          res.status(401).json({ error: 'Invalid administrator credentials.' });
           return;
         }
-        let [adminRow] = await db.select().from(users).where(eq(users.email, envEmail)).limit(1);
+        clearAuthFailures(adminLimitKey);
+        let [adminRow] = await db.select().from(users).where(sql`lower(${users.email}) = ${envEmail}`).limit(1);
         if (!adminRow) {
           const [created] = await db
             .insert(users)
@@ -3603,6 +4218,12 @@ async function startServer() {
           email: adminRow.email,
           role: 'ADMIN',
         });
+        const refresh = signRefreshToken({
+          userId: adminRow.id,
+          uid: adminRow.uid,
+          email: adminRow.email,
+          role: 'ADMIN',
+        });
         await logAdminAction(
           { uid: adminRow.uid, userId: adminRow.id, email: adminRow.email, role: 'ADMIN', source: 'session' },
           'ADMIN_LOGIN',
@@ -3611,39 +4232,64 @@ async function startServer() {
           'Signed in via server-configured admin password',
         );
         const fullUser = await fetchFullUser(adminRow.id);
-        res.json({ token, user: fullUser });
+        res.json({ token, refreshToken: refresh.token, user: fullUser });
         return;
       }
 
-      // Path 2: DB ADMIN account lookup (scrypt verification)
+      // Path 2: DB ADMIN account lookup (case-insensitive email/username + scrypt verification)
       const [candidate] = rawIdentifier
-        ? await db
-            .select()
-            .from(users)
-            .where(
-              or(eq(users.email, rawIdentifier), eq(users.usernameLower, rawIdentifier)),
-            )
-            .limit(1)
-        : await db.select().from(users).where(eq(users.role, 'ADMIN')).limit(1);
+        ? await withDbRetry(() =>
+            db
+              .select()
+              .from(users)
+              .where(
+                or(sql`lower(${users.email}) = ${rawIdentifier}`, eq(users.usernameLower, rawIdentifier)),
+              )
+              .limit(1),
+          )
+        : await withDbRetry(() => db.select().from(users).where(eq(users.role, 'ADMIN')).limit(1));
 
-      if (!candidate) {
+      const passwordOk = candidate?.passwordHash
+        ? verifySecret(password, candidate.passwordHash)
+        : (verifySecret(password, DUMMY_PASSWORD_HASH), false);
+
+      if (!candidate || candidate.role !== 'ADMIN' || !passwordOk) {
+        const fail = recordAuthFailure(adminLimitKey, { freeAttempts: 5, baseLockMs: 60_000, maxLockMs: 30 * 60 * 1000 });
+        logAuthEvent('auth.admin_login_failed', {
+          ip,
+          reason: !candidate ? 'not_found' : candidate.role !== 'ADMIN' ? 'not_admin' : 'invalid_password',
+          locked: fail.locked,
+          failures: fail.failures,
+        });
         res.status(401).json({ error: 'Invalid administrator credentials.' });
-        return;
-      }
-      if (candidate.role !== 'ADMIN') {
-        res.status(403).json({ error: 'Access denied. Administrator role is required.' });
         return;
       }
       if (candidate.status === 'SUSPENDED') {
         res.status(403).json({ error: 'This administrator account is suspended.' });
         return;
       }
-      if (!candidate.passwordHash || !verifySecret(password, candidate.passwordHash)) {
-        res.status(401).json({ error: 'Invalid administrator password.' });
-        return;
+
+      clearAuthFailures(adminLimitKey);
+
+      if (candidate.passwordHash && isLegacyPasswordHash(candidate.passwordHash)) {
+        try {
+          const upgradedHash = hashSecret(password);
+          await db.transaction(async (tx) => {
+            await tx.update(users).set({ passwordHash: upgradedHash }).where(eq(users.id, candidate.id));
+            await tx.insert(passwordHistory).values({ userId: candidate.id, passwordHash: upgradedHash });
+          });
+        } catch {
+          // Non-fatal
+        }
       }
 
       const token = signSessionToken({
+        userId: candidate.id,
+        uid: candidate.uid,
+        email: candidate.email,
+        role: 'ADMIN',
+      });
+      const refresh = signRefreshToken({
         userId: candidate.id,
         uid: candidate.uid,
         email: candidate.email,
@@ -3657,9 +4303,12 @@ async function startServer() {
         'Signed in via password verification',
       );
       const fullUser = await fetchFullUser(candidate.id);
-      res.json({ token, user: fullUser });
+      res.json({ token, refreshToken: refresh.token, user: fullUser });
     } catch (error) {
-      console.error('Admin login failed:', error);
+      logAuthEvent('auth.admin_login_error', {
+        ip,
+        message: error instanceof Error ? error.message : 'unknown_error',
+      });
       res.status(500).json({ error: 'Unable to sign in as administrator.' });
     }
   });

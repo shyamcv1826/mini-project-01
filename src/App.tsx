@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import type { AppLanguage, AppUser } from './types.ts';
-import { auth, logOutFirebase } from './lib/firebase.ts';
+import { auth, consumeGoogleRedirectResult, logOutFirebase } from './lib/firebase.ts';
 import { apiFetch, getSessionToken, setSessionToken } from './lib/api.ts';
+import {
+  clearActiveClientUserMarker,
+  clearClientAuthState,
+  hasActiveClientUserMarker,
+  markActiveClientUser,
+} from './lib/clientReset.ts';
 import {
   getTranslations,
   LanguageContext,
@@ -24,13 +30,15 @@ export default function App() {
   } | null>(null);
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [verificationNotice, setVerificationNotice] = useState<{ ok: boolean; message: string } | null>(null);
+  const processedVerifyTokensRef = useRef<Set<string>>(new Set());
 
-  // Handle single-use ?resetToken=..., /reset-password?token=..., and ?verifyEmailToken=... URL links
+  // Handle single-use ?resetToken=..., /reset-password?token=..., ?verifyEmailToken=..., and /verify-email?token=... URL links
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const isResetPath = window.location.pathname === '/reset-password';
+    const isVerifyPath = window.location.pathname === '/verify-email';
     const rt = params.get('resetToken') || (isResetPath ? params.get('token') : null);
-    const vt = params.get('verifyEmailToken');
+    const vt = params.get('verifyEmailToken') || (isVerifyPath ? params.get('token') : null);
     if (rt) {
       setResetToken(rt);
       params.delete('resetToken');
@@ -39,9 +47,12 @@ export default function App() {
       const nextUrl = `${basePath}${params.toString() ? `?${params.toString()}` : ''}`;
       window.history.replaceState({}, '', nextUrl);
     }
-    if (vt) {
+    if (vt && !processedVerifyTokensRef.current.has(vt)) {
+      processedVerifyTokensRef.current.add(vt);
       params.delete('verifyEmailToken');
-      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      if (isVerifyPath) params.delete('token');
+      const basePath = isVerifyPath ? '/' : window.location.pathname;
+      const nextUrl = `${basePath}${params.toString() ? `?${params.toString()}` : ''}`;
       window.history.replaceState({}, '', nextUrl);
       apiFetch<{ verified: boolean; message: string }>(
         '/api/auth/verify-email',
@@ -96,6 +107,7 @@ export default function App() {
 
   const applyUser = useCallback((nextUser: AppUser) => {
     setUser(nextUser);
+    markActiveClientUser(nextUser.id);
     const profLang = nextUser.patientProfile?.preferredLanguage;
     if (profLang === 'en' || profLang === 'hi' || profLang === 'kn') {
       setLanguageState(profLang);
@@ -107,21 +119,50 @@ export default function App() {
     const token = getSessionToken();
     if (token) {
       apiFetch<{ needsOnboarding: boolean; user: AppUser | null }>('/api/auth/me')
-        .then((res) => {
+        .then(async (res) => {
           if (res.user) {
             applyUser(res.user);
           } else {
             setSessionToken(null);
+            await clearClientAuthState();
             setUser(null);
+            setOnboarding(null);
           }
         })
-        .catch(() => {
+        .catch(async () => {
           setSessionToken(null);
+          await clearClientAuthState();
           setUser(null);
+          setOnboarding(null);
         })
         .finally(() => setBooting(false));
       return;
     }
+
+    let cancelled = false;
+    void consumeGoogleRedirectResult()
+      .then(async (redirectUser) => {
+        if (!redirectUser || cancelled) return;
+        setSessionToken(null);
+        const idToken = await redirectUser.getIdToken(true);
+        const res = await apiFetch<{
+          needsOnboarding: boolean;
+          user: AppUser | null;
+          firebaseUser?: { uid: string; email: string; name: string };
+        }>('/api/auth/me', { headers: { Authorization: `Bearer ${idToken}` } }, { requireAuth: false });
+        if (cancelled) return;
+        if (res.needsOnboarding && res.firebaseUser) {
+          setOnboarding({ firebaseUser: res.firebaseUser });
+          setUser(null);
+        } else if (res.user) {
+          applyUser(res.user);
+          setOnboarding(null);
+        }
+        setBooting(false);
+      })
+      .catch(() => {
+        // Ignore cancelled or unavailable redirect state
+      });
 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (getSessionToken()) {
@@ -129,6 +170,9 @@ export default function App() {
         return;
       }
       if (!fbUser) {
+        if (hasActiveClientUserMarker()) {
+          clearActiveClientUserMarker();
+        }
         setUser(null);
         setOnboarding(null);
         setBooting(false);
@@ -141,23 +185,59 @@ export default function App() {
           firebaseUser?: { uid: string; email: string; name: string };
         }>('/api/auth/me');
         if (res.needsOnboarding && res.firebaseUser) {
-          setOnboarding({ firebaseUser: res.firebaseUser });
-          setUser(null);
+          // If a previously signed-in account was wiped on the backend, force a clean return to Login/Signup
+          if (hasActiveClientUserMarker()) {
+            setSessionToken(null);
+            try {
+              await logOutFirebase();
+            } catch {
+              // Ignore
+            }
+            await clearClientAuthState();
+            setOnboarding(null);
+            setUser(null);
+            if (window.location.pathname !== '/') {
+              window.history.replaceState({}, '', '/');
+            }
+          } else {
+            setOnboarding({ firebaseUser: res.firebaseUser });
+            setUser(null);
+          }
         } else if (res.user) {
           applyUser(res.user);
           setOnboarding(null);
         }
       } catch {
+        setSessionToken(null);
+        try {
+          await logOutFirebase();
+        } catch {
+          // Ignore
+        }
+        await clearClientAuthState();
+        setOnboarding(null);
         setUser(null);
       } finally {
         setBooting(false);
       }
     });
-    return () => unsubscribe();
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [applyUser]);
 
   const handleSignOut = async () => {
+    const activeToken = getSessionToken();
+    if (activeToken) {
+      try {
+        await apiFetch('/api/auth/logout', { method: 'POST' });
+      } catch {
+        // Proceed with local sign-out even if offline
+      }
+    }
     setSessionToken(null);
+    clearActiveClientUserMarker();
     setUser(null);
     setOnboarding(null);
     try {
@@ -211,11 +291,32 @@ export default function App() {
       ) : user.role === 'ADMIN' ? (
         <AdminDashboard user={user} onSignOut={handleSignOut} />
       ) : (
-        <PatientDashboard
-          user={user}
-          onUserUpdated={applyUser}
-          onSignOut={handleSignOut}
-        />
+        <>
+          {verificationNotice && (
+            <div
+              role="status"
+              className={`fixed top-4 left-1/2 -translate-x-1/2 z-[100] flex items-center gap-3 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-lg max-w-[92vw] ${
+                verificationNotice.ok
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                  : 'border-amber-300 bg-amber-50 text-amber-900'
+              }`}
+            >
+              <span>{verificationNotice.message}</span>
+              <button
+                type="button"
+                onClick={() => setVerificationNotice(null)}
+                className="font-bold underline cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          <PatientDashboard
+            user={user}
+            onUserUpdated={applyUser}
+            onSignOut={handleSignOut}
+          />
+        </>
       )}
     </LanguageContext.Provider>
   );

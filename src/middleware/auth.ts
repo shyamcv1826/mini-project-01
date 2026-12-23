@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { verifySessionToken } from '../lib/session.ts';
 import { db, isTransientDbError, withDbRetry } from '../db/index.ts';
-import { users } from '../db/schema.ts';
+import { systemSettings, users } from '../db/schema.ts';
 
 export interface AuthContext {
   userId: number | null;
@@ -23,6 +23,21 @@ function normalizeRole(raw: string | null | undefined): 'PATIENT' | 'DOCTOR' | '
 
 export interface AuthRequest extends Request {
   auth?: AuthContext;
+}
+
+export function getRevocationSettingKey(userId: number): string {
+  return `auth_revoked_after:${userId}`;
+}
+
+export async function isTokenRevokedForUser(userId: number, issuedAtMs: number): Promise<boolean> {
+  const key = getRevocationSettingKey(userId);
+  const [row] = await withDbRetry(() =>
+    db.select({ value: systemSettings.value }).from(systemSettings).where(eq(systemSettings.key, key)).limit(1),
+  );
+  if (!row?.value) return false;
+  const revokedAfterMs = Number(row.value);
+  if (!Number.isFinite(revokedAfterMs) || revokedAfterMs <= 0) return false;
+  return issuedAtMs <= revokedAfterMs;
 }
 
 export const requireAuth = async (
@@ -46,27 +61,38 @@ export const requireAuth = async (
   if (token.startsWith('mb.')) {
     const payload = verifySessionToken(token);
     if (!payload) {
-      res.status(401).json({ error: 'Unauthorized: Invalid or expired session' });
+      res.status(401).json({ error: 'Unauthorized: Invalid or expired session', code: 'SESSION_EXPIRED' });
       return;
     }
     try {
-      const [dbUser] = await withDbRetry(() =>
-        db
-          .select({
-            id: users.id,
-            uid: users.uid,
-            email: users.email,
-            name: users.name,
-            role: users.role,
-            status: users.status,
-          })
-          .from(users)
-          .where(eq(users.id, payload.userId))
-          .limit(1),
-      );
+      const [dbUser, revoked] = await Promise.all([
+        withDbRetry(() =>
+          db
+            .select({
+              id: users.id,
+              uid: users.uid,
+              email: users.email,
+              name: users.name,
+              role: users.role,
+              status: users.status,
+            })
+            .from(users)
+            .where(eq(users.id, payload.userId))
+            .limit(1),
+        ).then((rows) => rows[0]),
+        isTokenRevokedForUser(payload.userId, payload.iatMs),
+      ]);
 
       if (!dbUser) {
         res.status(401).json({ error: 'Unauthorized: Account not found' });
+        return;
+      }
+
+      if (revoked) {
+        res.status(401).json({
+          error: 'Your session was invalidated. Please sign in again.',
+          code: 'SESSION_REVOKED',
+        });
         return;
       }
 
@@ -87,7 +113,7 @@ export const requireAuth = async (
       next();
       return;
     } catch (error) {
-      console.error('Session lookup failed:', error);
+      console.error('Session lookup failed:', error instanceof Error ? error.message : error);
       const status = isTransientDbError(error) ? 503 : 500;
       res.status(status).json({
         error:
@@ -104,13 +130,13 @@ export const requireAuth = async (
   try {
     decoded = await adminAuth.verifyIdToken(token);
   } catch (error) {
-    console.error('Firebase ID token verification failed:', error);
+    console.error('Firebase ID token verification failed:', error instanceof Error ? error.message : error);
     res.status(401).json({ error: 'Unauthorized: Invalid token' });
     return;
   }
 
   try {
-    const email = decoded.email ?? '';
+    const email = (decoded.email ?? '').trim().toLowerCase();
     const [dbUser] = await withDbRetry(() =>
       db
         .select({
@@ -142,7 +168,7 @@ export const requireAuth = async (
     };
     next();
   } catch (error) {
-    console.error('User lookup after Firebase token verification failed:', error);
+    console.error('User lookup after Firebase token verification failed:', error instanceof Error ? error.message : error);
     const status = isTransientDbError(error) ? 503 : 500;
     res.status(status).json({
       error:
