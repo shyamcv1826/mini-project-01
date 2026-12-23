@@ -11,17 +11,17 @@ import {
   RefreshCw,
   ShieldCheck,
   Shield,
-  Check,
   ExternalLink,
   Loader2,
 } from 'lucide-react';
 import type { AppUser } from '../types.ts';
 import { apiFetch, setSessionToken } from '../lib/api.ts';
-import { signInWithGoogle } from '../lib/firebase.ts';
+import { logOutFirebase, sendFirebaseAdminPasswordReset, signInWithGoogle } from '../lib/firebase.ts';
 import { detectDefaultCountryCode } from '../lib/phone.ts';
 import {
   EMAIL_UPPERCASE_ERROR,
   MAX_USER_AGE,
+  formatPasswordViolationsError,
   validateAge,
   validateEmail,
   validateEmailStartsWithLetter,
@@ -36,6 +36,7 @@ import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
 
 interface AuthPortalProps {
+  portalMode?: 'patient' | 'admin';
   onAuthenticated: (user: AppUser) => void;
   onNeedsOnboarding: (firebaseInfo: { uid: string; email: string; name: string }) => void;
   initialResetToken?: string | null;
@@ -53,6 +54,8 @@ interface AdminStatusResponse {
   envConfigured: boolean;
   hasAdminAccount: boolean;
   needsSetup: boolean;
+  canInviteSetup?: boolean;
+  setupTokenRequired?: boolean;
 }
 
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
@@ -88,39 +91,8 @@ function getInitialDailyQuoteIndex(): number {
   return Math.abs(dayOfYear) % DAILY_HEALTH_QUOTES.length;
 }
 
-function PasswordChecklist({ password, dark = true }: { password: string; dark?: boolean }) {
-  const res = validatePasswordPolicy(password);
-  const items = [
-    { key: 'minLength', label: '8+ characters', ok: res.checks.minLength },
-    { key: 'uppercase', label: 'Uppercase (A-Z)', ok: res.checks.uppercase },
-    { key: 'lowercase', label: 'Lowercase (a-z)', ok: res.checks.lowercase },
-    { key: 'number', label: 'Number (0-9)', ok: res.checks.number },
-    { key: 'special', label: 'Special (@#$!)', ok: res.checks.special },
-  ];
-  return (
-    <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-2 gap-y-1 pt-1">
-      {items.map((item) => (
-        <div
-          key={item.key}
-          className={`flex items-center gap-1 text-[10px] font-medium ${
-            item.ok
-              ? dark
-                ? 'text-emerald-300'
-                : 'text-emerald-700'
-              : dark
-                ? 'text-white/65'
-                : 'text-slate-500'
-          }`}
-        >
-          {item.ok ? <Check className="h-3 w-3 shrink-0" /> : <span className="h-1.5 w-1.5 rounded-full bg-current opacity-50 ml-0.5 mr-0.5" />}
-          <span>{item.label}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export function AuthPortal({
+  portalMode = 'patient',
   onAuthenticated,
   onNeedsOnboarding,
   initialResetToken,
@@ -129,7 +101,7 @@ export function AuthPortal({
   onDismissVerificationNotice,
 }: AuthPortalProps) {
   const { language, t, setLanguage } = useLanguage();
-  const [portal, setPortal] = useState<'patient' | 'admin'>('patient');
+  const portal = portalMode;
   const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [heroImgError, setHeroImgError] = useState(false);
 
@@ -160,18 +132,23 @@ export function AuthPortal({
 
   // Admin portal fields
   const [adminStatus, setAdminStatus] = useState<AdminStatusResponse | null>(null);
+  const [adminRegisterMode, setAdminRegisterMode] = useState(false);
+  const [adminSetupToken, setAdminSetupToken] = useState('');
   const [adminName, setAdminName] = useState('MediBridge Administrator');
   const [adminUsername, setAdminUsername] = useState('admin');
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
   const [showAdminPassword, setShowAdminPassword] = useState(false);
+  const [passwordTouched, setPasswordTouched] = useState(false);
 
   // Forgot password modal
   const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotPortal, setForgotPortal] = useState<'patient' | 'admin'>('patient');
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotLoading, setForgotLoading] = useState(false);
   const [forgotResult, setForgotResult] = useState<{ message: string; resetPreviewUrl?: string; resetTokenPreview?: string } | null>(null);
   const [forgotError, setForgotError] = useState<string | null>(null);
+  const [adminResetBanner, setAdminResetBanner] = useState(false);
 
   // Reset password modal (via ?resetToken=... or preview link)
   const [resetToken, setResetToken] = useState<string | null>(initialResetToken ?? null);
@@ -193,6 +170,19 @@ export function AuthPortal({
       setResetSuccess(null);
     }
   }, [initialResetToken]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('adminReset') === '1') {
+      if (portal === 'admin') {
+        setAdminResetBanner(true);
+      }
+      params.delete('adminReset');
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, [portal]);
 
   useEffect(() => {
     if (portal === 'admin' && !adminStatus) {
@@ -361,6 +351,11 @@ export function AuthPortal({
           },
           { requireAuth: false },
         );
+        if (res.user.role === 'ADMIN') {
+          setSessionToken(null);
+          setError('Invalid email or password.');
+          return;
+        }
         setSessionToken(res.token, res.refreshToken ?? null);
         onAuthenticated(res.user);
       }
@@ -376,10 +371,11 @@ export function AuthPortal({
     setError(null);
     setLoading(true);
     try {
-      if (adminStatus?.needsSetup) {
-        const pwCheck = validatePasswordPolicy(adminPassword);
-        if (!pwCheck.valid) {
-          setError(pwCheck.error || 'Admin password must meet all policy requirements.');
+      const isRegisteringAdmin = Boolean(adminStatus?.needsSetup || adminRegisterMode);
+      if (isRegisteringAdmin) {
+        const violationErr = formatPasswordViolationsError(adminPassword);
+        if (violationErr) {
+          setError(violationErr);
           setLoading(false);
           return;
         }
@@ -392,6 +388,7 @@ export function AuthPortal({
               username: adminUsername.trim(),
               email: adminEmail.trim().toLowerCase(),
               password: adminPassword,
+              setupToken: adminSetupToken.trim() || undefined,
             }),
           },
           { requireAuth: false },
@@ -436,24 +433,41 @@ export function AuthPortal({
     const normalizedEmail = eCheck.normalized;
     setForgotLoading(true);
     try {
-      const res = await apiFetch<{
-        sent: boolean;
-        message: string;
-        resetPreviewUrl?: string;
-        resetTokenPreview?: string;
-      }>(
-        '/api/auth/forgot-password',
-        {
-          method: 'POST',
-          body: JSON.stringify({ email: normalizedEmail }),
-        },
-        { requireAuth: false },
-      );
-      setForgotResult({
-        message: res.message,
-        resetPreviewUrl: res.resetPreviewUrl,
-        resetTokenPreview: res.resetTokenPreview,
-      });
+      if (forgotPortal === 'admin') {
+        const [, res] = await Promise.all([
+          sendFirebaseAdminPasswordReset(normalizedEmail),
+          apiFetch<{ sent: boolean; message: string }>(
+            '/api/admin/forgot-password',
+            {
+              method: 'POST',
+              body: JSON.stringify({ email: normalizedEmail }),
+            },
+            { requireAuth: false },
+          ),
+        ]);
+        setForgotResult({
+          message: res.message || t.adminForgotPasswordNeutral,
+        });
+      } else {
+        const res = await apiFetch<{
+          sent: boolean;
+          message: string;
+          resetPreviewUrl?: string;
+          resetTokenPreview?: string;
+        }>(
+          '/api/auth/forgot-password',
+          {
+            method: 'POST',
+            body: JSON.stringify({ email: normalizedEmail }),
+          },
+          { requireAuth: false },
+        );
+        setForgotResult({
+          message: res.message,
+          resetPreviewUrl: res.resetPreviewUrl,
+          resetTokenPreview: res.resetTokenPreview,
+        });
+      }
     } catch (err) {
       setForgotError(err instanceof Error ? err.message : 'Could not process reset request.');
     } finally {
@@ -510,15 +524,34 @@ export function AuthPortal({
         needsOnboarding: boolean;
         user: AppUser | null;
         firebaseUser?: { uid: string; email: string; name: string };
-      }>('/api/auth/me', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      }, { requireAuth: false });
+      }>(
+        '/api/auth/me',
+        {
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'X-Auth-Portal': portal,
+          },
+        },
+        { requireAuth: false },
+      );
       if (me.needsOnboarding && me.firebaseUser) {
+        if (portal === 'admin') {
+          await logOutFirebase().catch(() => {});
+          setError('Please use the correct portal for this account.');
+          return;
+        }
         onNeedsOnboarding(me.firebaseUser);
       } else if (me.user) {
+        if ((portal === 'patient' && me.user.role === 'ADMIN') || (portal === 'admin' && me.user.role !== 'ADMIN')) {
+          await logOutFirebase().catch(() => {});
+          setSessionToken(null);
+          setError('Please use the correct portal for this account.');
+          return;
+        }
         onAuthenticated(me.user);
       }
     } catch (err) {
+      await logOutFirebase().catch(() => {});
       const msg = err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.';
       setError(msg.replace('Firebase: ', ''));
     } finally {
@@ -618,39 +651,27 @@ export function AuthPortal({
 
           <div className="order-1 lg:order-2 lg:col-span-7 flex justify-center lg:justify-start lg:pl-4 xl:pl-8">
             <div className="w-full max-w-[460px] rounded-2xl border border-white/45 bg-[#0A343D]/72 backdrop-blur-xl px-6 py-6 sm:px-8 sm:py-7 shadow-[0_24px_70px_rgba(2,18,22,0.55),inset_0_1px_0_rgba(255,255,255,0.28)]">
-              {/* Portal Switcher: Patient vs Admin */}
-              <div className="mb-5 grid grid-cols-2 rounded-xl bg-black/25 p-1 border border-white/20">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPortal('patient');
-                    setError(null);
-                  }}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all cursor-pointer ${
-                    portal === 'patient'
-                      ? 'bg-white text-[#0B3940] shadow-sm'
-                      : 'text-teal-100/85 hover:text-white'
-                  }`}
-                >
-                  <User className="h-3.5 w-3.5" />
-                  <span>Patient Portal</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPortal('admin');
-                    setError(null);
-                  }}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all cursor-pointer ${
-                    portal === 'admin'
-                      ? 'bg-[#0D9488] text-white shadow-sm'
-                      : 'text-teal-100/85 hover:text-white'
-                  }`}
-                >
-                  <Shield className="h-3.5 w-3.5" />
-                  <span>Admin Login</span>
-                </button>
-              </div>
+              {/* Public patient login shows no Admin entry point; isolated admin route locks to admin mode */}
+              {portal === 'admin' && (
+                <div className="mb-4 flex items-center justify-between gap-2 rounded-xl bg-black/25 px-3 py-2 border border-white/20 text-xs text-teal-100">
+                  <span className="inline-flex items-center gap-1.5 font-semibold">
+                    <Shield className="h-3.5 w-3.5 text-teal-300" />
+                    <span>Isolated Administrator Portal</span>
+                  </span>
+                  {adminStatus?.canInviteSetup && !adminStatus.needsSetup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminRegisterMode((prev) => !prev);
+                        setError(null);
+                      }}
+                      className="text-[11px] font-semibold text-teal-200 underline underline-offset-2 hover:text-white cursor-pointer"
+                    >
+                      {adminRegisterMode ? 'Back to Sign In' : 'Register Admin'}
+                    </button>
+                  )}
+                </div>
+              )}
 
               {verificationNotice && (
                 <div
@@ -688,11 +709,11 @@ export function AuthPortal({
                 <div className="space-y-4">
                   <div className="text-center mb-3">
                     <h2 className="font-display text-2xl font-bold tracking-tight text-white">
-                      {adminStatus?.needsSetup ? 'Initialize Admin Account' : 'Administrator Access'}
+                      {adminStatus?.needsSetup || adminRegisterMode ? 'Register Admin Account' : 'Administrator Access'}
                     </h2>
                     <p className="mt-1 text-xs text-teal-100/85">
-                      {adminStatus?.needsSetup
-                        ? 'Create the first password-protected administrator account for MediBridge.'
+                      {adminStatus?.needsSetup || adminRegisterMode
+                        ? 'Create a password-protected administrator account using your onboarding access.'
                         : 'Restricted to authorized MediBridge pharmacy administrators.'}
                     </p>
                   </div>
@@ -703,9 +724,23 @@ export function AuthPortal({
                       <span>Checking admin security status…</span>
                     </div>
                   ) : (
-                    <form onSubmit={handleAdminSubmit} className="space-y-3.5" autoComplete="on">
-                      {adminStatus.needsSetup && (
+                    <form onSubmit={handleAdminSubmit} noValidate className="space-y-3.5" autoComplete="on">
+                      {(adminStatus.needsSetup || adminRegisterMode) && (
                         <>
+                          {adminStatus.setupTokenRequired && (
+                            <div className="relative">
+                              <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/80" />
+                              <input
+                                id="admin-setup-token"
+                                name="setupToken"
+                                type="password"
+                                value={adminSetupToken}
+                                onChange={(e) => setAdminSetupToken(e.target.value)}
+                                placeholder="Admin Invite / Setup Token"
+                                className="w-full rounded-lg bg-white/18 pl-10 pr-4 py-2.5 text-sm text-white placeholder:text-white/75 border border-white/40 focus:border-teal-200 focus:bg-white/25 focus:outline-none"
+                              />
+                            </div>
+                          )}
                           <div className="relative">
                             <User className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/80" />
                             <input
@@ -775,7 +810,40 @@ export function AuthPortal({
                         </button>
                       </div>
 
-                      {adminStatus.needsSetup && <PasswordChecklist password={adminPassword} dark />}
+                      {adminResetBanner && (
+                        <div className="flex items-start justify-between gap-2 rounded-xl border border-emerald-300/60 bg-emerald-950/75 px-3.5 py-2.5 text-xs text-emerald-100">
+                          <div className="flex items-start gap-2">
+                            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                            <span>{t.adminResetReturnedNotice}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setAdminResetBanner(false)}
+                            className="text-white/70 hover:text-white cursor-pointer"
+                            aria-label="Dismiss notice"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
+
+                      {!adminStatus.needsSetup && !adminRegisterMode && (
+                        <div className="flex items-center justify-end -mt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setForgotPortal('admin');
+                              setForgotEmail(adminEmail.includes('@') ? adminEmail.trim().toLowerCase() : '');
+                              setForgotError(null);
+                              setForgotResult(null);
+                              setForgotOpen(true);
+                            }}
+                            className="text-xs font-medium text-teal-100 hover:text-white underline underline-offset-2 cursor-pointer"
+                          >
+                            {t.adminForgotPasswordLink}
+                          </button>
+                        </div>
+                      )}
 
                       <button
                         type="submit"
@@ -784,7 +852,7 @@ export function AuthPortal({
                       >
                         {loading
                           ? 'Verifying…'
-                          : adminStatus.needsSetup
+                          : adminStatus.needsSetup || adminRegisterMode
                             ? 'Create Admin & Open Dashboard'
                             : 'Unlock Admin Dashboard'}
                       </button>
@@ -915,8 +983,8 @@ export function AuthPortal({
                           }}
                           placeholder={
                             mode === 'login'
-                              ? 'Email, 10-digit mobile, or username'
-                              : 'Email address (lowercase, e.g. user123@gmail.com)'
+                              ? 'Email, mobile number, or username'
+                              : 'Email address'
                           }
                           aria-label={mode === 'login' ? 'Email, mobile number, or username' : 'Email Address'}
                           className={`w-full rounded-lg bg-white/20 pl-11 pr-4 py-3 text-sm font-medium text-white placeholder:text-white/80 border focus:bg-white/28 focus:outline-none focus:ring-2 transition-all ${
@@ -965,8 +1033,14 @@ export function AuthPortal({
                           minLength={mode === 'signup' ? 8 : 1}
                           autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                           value={password}
-                          onChange={(e) => setPassword(e.target.value)}
-                          placeholder={mode === 'signup' ? 'Strong Password (8+ chars)' : 'Password'}
+                          onChange={(e) => {
+                            setPassword(e.target.value);
+                            setError(null);
+                          }}
+                          onBlur={() => {
+                            if (mode === 'signup' && password) setPasswordTouched(true);
+                          }}
+                          placeholder="Password"
                           aria-label="Password"
                           className="w-full rounded-lg bg-white/20 pl-11 pr-11 py-3 text-sm font-medium text-white placeholder:text-white/80 border border-white/45 focus:border-teal-200 focus:bg-white/28 focus:outline-none focus:ring-2 focus:ring-teal-300/45 transition-all"
                         />
@@ -979,7 +1053,11 @@ export function AuthPortal({
                           {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                         </button>
                       </div>
-                      {mode === 'signup' && <PasswordChecklist password={password} dark />}
+                      {mode === 'signup' && passwordTouched && password && !validatePasswordPolicy(password).valid && (
+                        <p className="mt-1 text-[11px] font-medium text-red-200" role="alert">
+                          {formatPasswordViolationsError(password)}
+                        </p>
+                      )}
                     </div>
 
                     {mode === 'login' && (
@@ -1188,8 +1266,14 @@ export function AuthPortal({
               <div className="flex items-center gap-2.5">
                 <BrandLogo sizeClass="h-9 w-9" />
                 <div>
-                  <h3 className="font-display text-base font-bold text-[#0F172A]">Forgot Password</h3>
-                  <p className="text-xs text-slate-500">Request a single-use expiring reset link (30 min)</p>
+                  <h3 className="font-display text-base font-bold text-[#0F172A]">
+                    {forgotPortal === 'admin' ? t.adminForgotPasswordTitle : 'Forgot Password'}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    {forgotPortal === 'admin'
+                      ? t.adminForgotPasswordSubtitle
+                      : 'Request a single-use expiring reset link (30 min)'}
+                  </p>
                 </div>
               </div>
               <button
@@ -1292,7 +1376,11 @@ export function AuthPortal({
                     disabled={forgotLoading}
                     className="rounded-xl bg-[#0D9488] px-5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer"
                   >
-                    {forgotLoading ? 'Generating…' : 'Send Reset Link'}
+                    {forgotLoading
+                      ? 'Sending…'
+                      : forgotPortal === 'admin'
+                        ? t.adminSendResetLinkBtn
+                        : 'Send Reset Link'}
                   </button>
                 </div>
               </form>
@@ -1344,7 +1432,6 @@ export function AuthPortal({
                   onClick={() => {
                     setResetToken(null);
                     setResetSuccess(null);
-                    setPortal('patient');
                     setMode('login');
                   }}
                   className="w-full rounded-xl bg-[#0D9488] px-5 py-2.5 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
@@ -1379,7 +1466,11 @@ export function AuthPortal({
                       {showResetNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
                   </div>
-                  <PasswordChecklist password={resetNewPassword} dark={false} />
+                  {resetNewPassword && !validatePasswordPolicy(resetNewPassword).valid && (
+                    <p className="mt-1 text-[11px] font-medium text-red-600" role="alert">
+                      {formatPasswordViolationsError(resetNewPassword)}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label htmlFor="reset-confirm-pw" className="block text-xs font-semibold text-slate-700 mb-1">

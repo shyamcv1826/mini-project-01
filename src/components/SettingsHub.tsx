@@ -34,8 +34,11 @@ import {
 import { PhoneInput } from './PhoneInput.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { detectDefaultCountryCode } from '../lib/phone.ts';
+import { EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
+import { auth } from '../lib/firebase.ts';
 import {
   MAX_USER_AGE,
+  formatPasswordViolationsError,
   normalizePhoneInput,
   validateAge,
   validatePasswordPolicy,
@@ -131,8 +134,69 @@ export function SettingsHub({
   const [pwSuccess, setPwSuccess] = useState<string | null>(null);
   const [sendingResetLink, setSendingResetLink] = useState(false);
   const [resetLinkMsg, setResetLinkMsg] = useState<{ message: string; url?: string } | null>(null);
+  const [pwTouched, setPwTouched] = useState(false);
+
+  // Privacy re-authentication gate state
+  const [pendingPrivacyAction, setPendingPrivacyAction] = useState<(() => void) | null>(null);
+  const [gatePassword, setGatePassword] = useState('');
+  const [gateShowPw, setGateShowPw] = useState(false);
+  const [gateError, setGateError] = useState<string | null>(null);
+  const [gateVerifying, setGateVerifying] = useState(false);
 
   const hasPassword = Boolean(user.hasPassword);
+
+  const runWithPrivacyPasswordGate = (action: () => void) => {
+    if (!hasPassword) {
+      action();
+      return;
+    }
+    setGatePassword('');
+    setGateError(null);
+    setGateShowPw(false);
+    setPendingPrivacyAction(() => action);
+  };
+
+  const handleConfirmPrivacyGate = async (e: FormEvent) => {
+    e.preventDefault();
+    setGateError(null);
+    if (!gatePassword) {
+      setGateError('Please enter your current password.');
+      return;
+    }
+    setGateVerifying(true);
+    try {
+      const fbUser = auth.currentUser;
+      const usesFbPassword = Boolean(
+        fbUser &&
+          fbUser.email &&
+          fbUser.providerData.some((p) => p.providerId === 'password'),
+      );
+      if (usesFbPassword && fbUser && fbUser.email) {
+        const cred = EmailAuthProvider.credential(fbUser.email, gatePassword);
+        await reauthenticateWithCredential(fbUser, cred);
+      } else {
+        await apiFetch<{ verified: boolean }>('/api/auth/verify-password', {
+          method: 'POST',
+          body: JSON.stringify({ currentPassword: gatePassword }),
+        });
+      }
+      const actionToRun = pendingPrivacyAction;
+      setPendingPrivacyAction(null);
+      setGatePassword('');
+      if (actionToRun) actionToRun();
+    } catch (err) {
+      const msg =
+        err instanceof Error &&
+        (err.message.includes('wrong-password') || err.message.includes('invalid-credential'))
+          ? 'Current password is incorrect.'
+          : err instanceof Error
+            ? err.message
+            : 'Current password is incorrect.';
+      setGateError(msg);
+    } finally {
+      setGateVerifying(false);
+    }
+  };
 
   // Permissions state
   const [cameraState, setCameraState] = useState<'unknown' | 'granted' | 'denied' | 'unsupported'>('unknown');
@@ -355,13 +419,14 @@ export function SettingsHub({
     e.preventDefault();
     setPwError(null);
     setPwSuccess(null);
+    setPwTouched(true);
     if (hasPassword && !currentPassword) {
       setPwError('Please enter your current password.');
       return;
     }
-    const pwCheck = validatePasswordPolicy(newPassword);
-    if (!pwCheck.valid) {
-      setPwError(pwCheck.error || 'New password does not meet policy requirements.');
+    const violationErr = formatPasswordViolationsError(newPassword);
+    if (violationErr) {
+      setPwError(violationErr);
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -369,11 +434,23 @@ export function SettingsHub({
       return;
     }
     if (hasPassword && currentPassword && newPassword === currentPassword) {
-      setPwError('You cannot reuse a previously used password.');
+      setPwError('New password must be different from your current password.');
       return;
     }
     setChangingPw(true);
     try {
+      const fbUser = auth.currentUser;
+      const usesFbPassword = Boolean(
+        hasPassword &&
+          fbUser &&
+          fbUser.email &&
+          fbUser.providerData.some((p) => p.providerId === 'password'),
+      );
+      if (usesFbPassword && fbUser && fbUser.email) {
+        const cred = EmailAuthProvider.credential(fbUser.email, currentPassword);
+        await reauthenticateWithCredential(fbUser, cred);
+      }
+
       const res = await apiFetch<{
         changed: boolean;
         hasPassword?: boolean;
@@ -398,6 +475,7 @@ export function SettingsHub({
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
+      setPwTouched(false);
       setShowCurrentPw(false);
       setShowNewPw(false);
       setShowConfirmNewPw(false);
@@ -406,7 +484,14 @@ export function SettingsHub({
       }
       onToast(hasPassword ? 'Password updated.' : 'Password set.');
     } catch (err) {
-      setPwError(err instanceof Error ? err.message : 'Could not change password.');
+      const msg =
+        err instanceof Error &&
+        (err.message.includes('wrong-password') || err.message.includes('invalid-credential'))
+          ? 'Current password is incorrect.'
+          : err instanceof Error
+            ? err.message
+            : 'Could not change password.';
+      setPwError(msg);
     } finally {
       setChangingPw(false);
     }
@@ -799,9 +884,12 @@ export function SettingsHub({
                   role="switch"
                   aria-checked={privacyPrefs[item.key]}
                   onClick={() =>
-                    onPrivacyPrefsChange({
-                      ...privacyPrefs,
-                      [item.key]: !privacyPrefs[item.key],
+                    runWithPrivacyPasswordGate(() => {
+                      onPrivacyPrefsChange({
+                        ...privacyPrefs,
+                        [item.key]: !privacyPrefs[item.key],
+                      });
+                      onToast('Privacy setting updated.');
                     })
                   }
                   className={`relative h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
@@ -886,7 +974,7 @@ export function SettingsHub({
                 <div>
                   <h3 className="font-display text-base font-bold text-slate-900">Account Security &amp; Password</h3>
                   <p className="text-xs text-slate-500">
-                    Passwords require 8+ chars, uppercase, lowercase, number, and special character.
+                    Update your password or request a single-use reset link.
                   </p>
                 </div>
               </div>
@@ -987,7 +1075,10 @@ export function SettingsHub({
                       setNewPassword(e.target.value);
                       setPwError(null);
                     }}
-                    placeholder="New strong password"
+                    onBlur={() => {
+                      if (newPassword) setPwTouched(true);
+                    }}
+                    placeholder="Enter new password"
                     className="w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-10 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
                   />
                   <button
@@ -1038,26 +1129,18 @@ export function SettingsHub({
               </div>
 
               <div className={`${hasPassword ? 'md:col-span-3' : 'md:col-span-2'} flex flex-wrap items-center justify-between gap-3 pt-1`}>
-                <span className="text-[11px] text-slate-500">
+                <span className="text-[11px] min-h-[16px]">
                   {hasPassword && currentPassword && newPassword && newPassword === currentPassword ? (
-                    <span className="font-medium text-red-600">You cannot reuse a previously used password.</span>
+                    <span className="font-medium text-red-600">New password must be different from your current password.</span>
                   ) : confirmNewPassword && confirmNewPassword !== newPassword ? (
                     <span className="font-medium text-red-600">New password and confirm password do not match.</span>
-                  ) : validatePasswordPolicy(newPassword).valid ? (
-                    'Password meets all security requirements. Previously used passwords cannot be reused.'
-                  ) : (
-                    'Include uppercase, lowercase, number, and symbol (min 8 chars). Previously used passwords are blocked.'
-                  )}
+                  ) : pwTouched && newPassword && !validatePasswordPolicy(newPassword).valid ? (
+                    <span className="font-medium text-red-600">{formatPasswordViolationsError(newPassword)}</span>
+                  ) : null}
                 </span>
                 <button
                   type="submit"
-                  disabled={
-                    changingPw ||
-                    (hasPassword && !currentPassword) ||
-                    !validatePasswordPolicy(newPassword).valid ||
-                    newPassword !== confirmNewPassword ||
-                    (hasPassword && Boolean(currentPassword) && newPassword === currentPassword)
-                  }
+                  disabled={changingPw}
                   className="rounded-xl bg-[#0D9488] px-5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer shrink-0"
                 >
                   {changingPw ? 'Updating…' : hasPassword ? 'Change Password' : 'Set Password'}
@@ -1065,6 +1148,74 @@ export function SettingsHub({
               </div>
             </form>
           </div>
+
+          {/* Current Password Re-auth Modal for Privacy Changes */}
+          {pendingPrivacyAction && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+              onClick={() => setPendingPrivacyAction(null)}
+            >
+              <form
+                onSubmit={handleConfirmPrivacyGate}
+                noValidate
+                className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl space-y-4"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-50 text-[#0D9488]">
+                    <Lock className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-base font-bold text-slate-900">Confirm Identity</h3>
+                    <p className="text-xs text-slate-500">Enter your current password to update privacy settings.</p>
+                  </div>
+                </div>
+                {gateError && (
+                  <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    {gateError}
+                  </div>
+                )}
+                <div className="relative">
+                  <input
+                    type={gateShowPw ? 'text' : 'password'}
+                    autoFocus
+                    autoComplete="current-password"
+                    value={gatePassword}
+                    onChange={(e) => {
+                      setGatePassword(e.target.value);
+                      setGateError(null);
+                    }}
+                    placeholder="Current password"
+                    className="w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-10 py-2.5 text-sm focus:border-[#0D9488] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setGateShowPw((p) => !p)}
+                    aria-label={gateShowPw ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    {gateShowPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingPrivacyAction(null)}
+                    className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={gateVerifying}
+                    className="rounded-xl bg-[#0D9488] px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    {gateVerifying ? 'Verifying…' : 'Verify & Update'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
         </section>
       )}
 

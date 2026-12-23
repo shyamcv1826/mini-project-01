@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Pill, FlaskConical, Wind, Droplets, CircleDot, AlertTriangle, Upload, CheckCircle2 } from 'lucide-react';
 import { cn } from '../lib/utils.ts';
 import { checkImageClarity } from '../lib/safety.ts';
-import { getLocalMedicineImageForForm, resolveMedicineImage } from '../lib/medicineImages.ts';
+import { resolveMedicineImage } from '../lib/medicineImages.ts';
 import { useLanguage } from '../lib/i18n.ts';
 
 interface MedicineImageProps {
@@ -27,7 +27,6 @@ export function MedicineImage({
   const { t } = useLanguage();
   const inputRef = useRef<HTMLInputElement>(null);
   const resolvedSrc = resolveMedicineImage(src, dosageForm);
-  const formFallbackSrc = getLocalMedicineImageForForm(dosageForm);
   const [activeSrc, setActiveSrc] = useState(resolvedSrc);
   const [errored, setErrored] = useState(false);
   const [clarityState, setClarityState] = useState<'idle' | 'checking' | 'clear' | 'unclear'>('idle');
@@ -74,10 +73,6 @@ export function MedicineImage({
   const { Icon } = formMeta;
 
   const handleImgError = () => {
-    if (activeSrc !== formFallbackSrc) {
-      setActiveSrc(formFallbackSrc);
-      return;
-    }
     setErrored(true);
     if (verifyClarity) setClarityState('unclear');
   };
@@ -100,19 +95,15 @@ export function MedicineImage({
     <div className={cn('relative overflow-hidden bg-slate-100/90', className)}>
       {!activeSrc || errored ? (
         <div
-          className={cn(
-            'h-full w-full flex flex-col items-center justify-center bg-gradient-to-br px-2 text-center select-none',
-            formMeta.bg,
-            formMeta.tint,
-          )}
+          className="h-full w-full flex flex-col items-center justify-center bg-slate-100 border border-slate-200/80 px-2.5 text-center select-none text-slate-600"
           role="img"
           aria-label={alt}
         >
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/90 shadow-sm ring-1 ring-slate-200/70">
-            <Icon className="h-5 w-5" strokeWidth={1.9} />
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
+            <Icon className="h-4.5 w-4.5 text-[#0D9488]" strokeWidth={1.9} />
           </div>
-          <span className="mt-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-700 leading-tight">
-            {verifyClarity ? t.notClearlyVisible : formMeta.label}
+          <span className="mt-1.5 text-[10px] font-bold text-slate-700 leading-tight line-clamp-2">
+            {verifyClarity ? t.notClearlyVisible : alt || formMeta.label}
           </span>
         </div>
       ) : (

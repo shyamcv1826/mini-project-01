@@ -20,8 +20,29 @@ import { BrandLogo } from './components/BrandLogo.tsx';
 import { OnboardingModal } from './components/OnboardingModal.tsx';
 import { PatientDashboard } from './components/PatientDashboard.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
+import { NotFoundPage } from './components/NotFoundPage.tsx';
+import { isAdminPortalPath, isBlockedLegacyAdminPath } from './lib/adminRoute.ts';
+
+function useRobotsMeta(noindex: boolean) {
+  useEffect(() => {
+    let meta = document.querySelector('meta[name="robots"]');
+    if (noindex) {
+      if (!meta) {
+        meta = document.createElement('meta');
+        meta.setAttribute('name', 'robots');
+        document.head.appendChild(meta);
+      }
+      meta.setAttribute('content', 'noindex, nofollow');
+    } else if (meta) {
+      meta.remove();
+    }
+  }, [noindex]);
+}
 
 export default function App() {
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/',
+  );
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<AppUser | null>(null);
   const [language, setLanguageState] = useState<AppLanguage>(() => loadSavedLanguage());
@@ -31,6 +52,16 @@ export default function App() {
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [verificationNotice, setVerificationNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const processedVerifyTokensRef = useRef<Set<string>>(new Set());
+
+  const onAdminRoute = isAdminPortalPath(pathname);
+  const onBlockedAdminRoute = isBlockedLegacyAdminPath(pathname);
+  useRobotsMeta(onAdminRoute || onBlockedAdminRoute);
+
+  useEffect(() => {
+    const syncPath = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', syncPath);
+    return () => window.removeEventListener('popstate', syncPath);
+  }, []);
 
   // Handle single-use ?resetToken=..., /reset-password?token=..., ?verifyEmailToken=..., and /verify-email?token=... URL links
   useEffect(() => {
@@ -46,6 +77,7 @@ export default function App() {
       const basePath = isResetPath ? '/' : window.location.pathname;
       const nextUrl = `${basePath}${params.toString() ? `?${params.toString()}` : ''}`;
       window.history.replaceState({}, '', nextUrl);
+      setPathname(basePath);
     }
     if (vt && !processedVerifyTokensRef.current.has(vt)) {
       processedVerifyTokensRef.current.add(vt);
@@ -54,6 +86,7 @@ export default function App() {
       const basePath = isVerifyPath ? '/' : window.location.pathname;
       const nextUrl = `${basePath}${params.toString() ? `?${params.toString()}` : ''}`;
       window.history.replaceState({}, '', nextUrl);
+      setPathname(basePath);
       apiFetch<{ verified: boolean; message: string }>(
         '/api/auth/verify-email',
         { method: 'POST', body: JSON.stringify({ token: vt }) },
@@ -116,12 +149,26 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const portalHeader = { 'X-Auth-Portal': onAdminRoute ? 'admin' : 'patient' };
     const token = getSessionToken();
     if (token) {
-      apiFetch<{ needsOnboarding: boolean; user: AppUser | null }>('/api/auth/me')
+      apiFetch<{ needsOnboarding: boolean; user: AppUser | null }>('/api/auth/me', {
+        headers: portalHeader,
+      })
         .then(async (res) => {
           if (res.user) {
-            applyUser(res.user);
+            if (!onAdminRoute && res.user.role === 'ADMIN') {
+              setSessionToken(null);
+              await clearClientAuthState();
+              setUser(null);
+              setVerificationNotice({ ok: false, message: 'Please use the correct portal for this account.' });
+            } else if (onAdminRoute && res.user.role !== 'ADMIN') {
+              setSessionToken(null);
+              await clearClientAuthState();
+              setUser(null);
+            } else {
+              applyUser(res.user);
+            }
           } else {
             setSessionToken(null);
             await clearClientAuthState();
@@ -129,11 +176,14 @@ export default function App() {
             setOnboarding(null);
           }
         })
-        .catch(async () => {
+        .catch(async (err) => {
           setSessionToken(null);
           await clearClientAuthState();
           setUser(null);
           setOnboarding(null);
+          if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'PORTAL_MISMATCH') {
+            setVerificationNotice({ ok: false, message: 'Please use the correct portal for this account.' });
+          }
         })
         .finally(() => setBooting(false));
       return;
@@ -149,13 +199,29 @@ export default function App() {
           needsOnboarding: boolean;
           user: AppUser | null;
           firebaseUser?: { uid: string; email: string; name: string };
-        }>('/api/auth/me', { headers: { Authorization: `Bearer ${idToken}` } }, { requireAuth: false });
+        }>(
+          '/api/auth/me',
+          {
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'X-Auth-Portal': onAdminRoute ? 'admin' : 'patient',
+            },
+          },
+          { requireAuth: false },
+        );
         if (cancelled) return;
         if (res.needsOnboarding && res.firebaseUser) {
           setOnboarding({ firebaseUser: res.firebaseUser });
           setUser(null);
         } else if (res.user) {
-          applyUser(res.user);
+          if (!onAdminRoute && res.user.role === 'ADMIN') {
+            await logOutFirebase().catch(() => {});
+            await clearClientAuthState();
+            setUser(null);
+            setVerificationNotice({ ok: false, message: 'Please use the correct portal for this account.' });
+          } else {
+            applyUser(res.user);
+          }
           setOnboarding(null);
         }
         setBooting(false);
@@ -183,9 +249,10 @@ export default function App() {
           needsOnboarding: boolean;
           user: AppUser | null;
           firebaseUser?: { uid: string; email: string; name: string };
-        }>('/api/auth/me');
+        }>('/api/auth/me', {
+          headers: { 'X-Auth-Portal': onAdminRoute ? 'admin' : 'patient' },
+        });
         if (res.needsOnboarding && res.firebaseUser) {
-          // If a previously signed-in account was wiped on the backend, force a clean return to Login/Signup
           if (hasActiveClientUserMarker()) {
             setSessionToken(null);
             try {
@@ -198,16 +265,30 @@ export default function App() {
             setUser(null);
             if (window.location.pathname !== '/') {
               window.history.replaceState({}, '', '/');
+              setPathname('/');
             }
           } else {
             setOnboarding({ firebaseUser: res.firebaseUser });
             setUser(null);
           }
         } else if (res.user) {
-          applyUser(res.user);
-          setOnboarding(null);
+          if (!onAdminRoute && res.user.role === 'ADMIN') {
+            setSessionToken(null);
+            try {
+              await logOutFirebase();
+            } catch {
+              // Ignore
+            }
+            await clearClientAuthState();
+            setOnboarding(null);
+            setUser(null);
+            setVerificationNotice({ ok: false, message: 'Please use the correct portal for this account.' });
+          } else {
+            applyUser(res.user);
+            setOnboarding(null);
+          }
         }
-      } catch {
+      } catch (err) {
         setSessionToken(null);
         try {
           await logOutFirebase();
@@ -217,6 +298,9 @@ export default function App() {
         await clearClientAuthState();
         setOnboarding(null);
         setUser(null);
+        if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'PORTAL_MISMATCH') {
+          setVerificationNotice({ ok: false, message: 'Please use the correct portal for this account.' });
+        }
       } finally {
         setBooting(false);
       }
@@ -225,7 +309,7 @@ export default function App() {
       cancelled = true;
       unsubscribe();
     };
-  }, [applyUser]);
+  }, [applyUser, onAdminRoute]);
 
   const handleSignOut = async () => {
     const activeToken = getSessionToken();
@@ -256,6 +340,15 @@ export default function App() {
     [language, setLanguage],
   );
 
+  // Legacy /admin path always shows 404 Not Found
+  if (onBlockedAdminRoute) {
+    return (
+      <LanguageContext.Provider value={langValue}>
+        <NotFoundPage />
+      </LanguageContext.Provider>
+    );
+  }
+
   return (
     <LanguageContext.Provider value={langValue}>
       {booting ? (
@@ -265,6 +358,27 @@ export default function App() {
             <p className="text-xs text-slate-500">Loading your care workspace…</p>
           </div>
         </div>
+      ) : onAdminRoute ? (
+        user?.role === 'ADMIN' ? (
+          <AdminDashboard user={user} onUserUpdated={applyUser} onSignOut={handleSignOut} />
+        ) : user ? (
+          <NotFoundPage />
+        ) : (
+          <AuthPortal
+            portalMode="admin"
+            initialResetToken={resetToken}
+            onResetTokenConsumed={() => setResetToken(null)}
+            verificationNotice={verificationNotice}
+            onDismissVerificationNotice={() => setVerificationNotice(null)}
+            onAuthenticated={(authedUser) => {
+              setOnboarding(null);
+              applyUser(authedUser);
+            }}
+            onNeedsOnboarding={(fbInfo) => {
+              setOnboarding({ firebaseUser: fbInfo });
+            }}
+          />
+        )
       ) : onboarding ? (
         <OnboardingModal
           firebaseUser={onboarding.firebaseUser}
@@ -276,6 +390,7 @@ export default function App() {
         />
       ) : !user ? (
         <AuthPortal
+          portalMode="patient"
           initialResetToken={resetToken}
           onResetTokenConsumed={() => setResetToken(null)}
           verificationNotice={verificationNotice}
@@ -289,7 +404,27 @@ export default function App() {
           }}
         />
       ) : user.role === 'ADMIN' ? (
-        <AdminDashboard user={user} onSignOut={handleSignOut} />
+        <AuthPortal
+          portalMode="patient"
+          initialResetToken={resetToken}
+          onResetTokenConsumed={() => setResetToken(null)}
+          verificationNotice={{ ok: false, message: 'Please use the correct portal for this account.' }}
+          onDismissVerificationNotice={() => {
+            setVerificationNotice(null);
+            void handleSignOut();
+          }}
+          onAuthenticated={(authedUser) => {
+            if (authedUser.role === 'ADMIN') {
+              void handleSignOut();
+              return;
+            }
+            setOnboarding(null);
+            applyUser(authedUser);
+          }}
+          onNeedsOnboarding={(fbInfo) => {
+            setOnboarding({ firebaseUser: fbInfo });
+          }}
+        />
       ) : (
         <>
           {verificationNotice && (

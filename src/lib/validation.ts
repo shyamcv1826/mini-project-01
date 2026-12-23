@@ -53,6 +53,23 @@ export function validatePasswordPolicy(password: string): PasswordPolicyResult {
   return { valid: true, checks };
 }
 
+export function getViolatedPasswordRules(password: string): string[] {
+  const { checks } = validatePasswordPolicy(password);
+  const violations: string[] = [];
+  if (!checks.minLength) violations.push('at least 8 characters');
+  if (!checks.uppercase) violations.push('an uppercase letter (A–Z)');
+  if (!checks.lowercase) violations.push('a lowercase letter (a–z)');
+  if (!checks.number) violations.push('a number (0–9)');
+  if (!checks.special) violations.push('a special character (e.g. @, #, !, $)');
+  return violations;
+}
+
+export function formatPasswordViolationsError(password: string): string | null {
+  const violations = getViolatedPasswordRules(password);
+  if (violations.length === 0) return null;
+  return `Password needs ${violations.join(', ')}.`;
+}
+
 export function normalizeEmail(email: string): string {
   return String(email || '').trim().toLowerCase();
 }

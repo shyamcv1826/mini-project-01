@@ -136,6 +136,29 @@ export interface TranslationStrings {
   activeInventoryTitle: string;
   stockActivityTitle: string;
   refill: string;
+  adminSettingsTab: string;
+  adminSecurityTitle: string;
+  adminChangePasswordSubtitle: string;
+  currentPasswordLabel: string;
+  newPasswordLabel: string;
+  confirmNewPasswordLabel: string;
+  updatePasswordBtn: string;
+  updatingPasswordBtn: string;
+  showPasswordLabel: string;
+  hidePasswordLabel: string;
+  adminForgotPasswordLink: string;
+  adminForgotPasswordTitle: string;
+  adminForgotPasswordSubtitle: string;
+  adminForgotPasswordNeutral: string;
+  adminResetReturnedNotice: string;
+  adminWrongCurrentPassword: string;
+  adminPasswordUpdatedRelogin: string;
+  adminPasswordSameAsCurrent: string;
+  adminPasswordMismatch: string;
+  adminEnvOverrideNote: string;
+  adminReloginNowBtn: string;
+  adminRequiresReloginNotice: string;
+  adminSendResetLinkBtn: string;
 }
 
 const en: TranslationStrings = {
@@ -265,6 +288,29 @@ const en: TranslationStrings = {
   activeInventoryTitle: 'Active Medicine Inventory',
   stockActivityTitle: 'Stock Activity Log',
   refill: 'Refill',
+  adminSettingsTab: 'Settings',
+  adminSecurityTitle: 'Account Security & Password',
+  adminChangePasswordSubtitle: 'Update your administrator password. All active sessions will be signed out after the change.',
+  currentPasswordLabel: 'Current Password',
+  newPasswordLabel: 'New Password',
+  confirmNewPasswordLabel: 'Confirm New Password',
+  updatePasswordBtn: 'Update Password',
+  updatingPasswordBtn: 'Updating…',
+  showPasswordLabel: 'Show password',
+  hidePasswordLabel: 'Hide password',
+  adminForgotPasswordLink: 'Forgot Password?',
+  adminForgotPasswordTitle: 'Admin Password Reset',
+  adminForgotPasswordSubtitle: 'Enter your registered administrator Gmail or email address to receive a reset link.',
+  adminForgotPasswordNeutral: 'If an admin account exists for that email, a password reset link has been sent.',
+  adminResetReturnedNotice: 'If you completed your password reset via email, sign in below with your new administrator password.',
+  adminWrongCurrentPassword: 'Your current password is incorrect. Please try again.',
+  adminPasswordUpdatedRelogin: 'Administrator password updated successfully. Please sign in again with your new password.',
+  adminPasswordSameAsCurrent: 'New password must be different from your current password.',
+  adminPasswordMismatch: 'New password and confirm password do not match.',
+  adminEnvOverrideNote: 'Note: A server-side ADMIN_PASSWORD secret is currently active. Updating your password here saves a new database password and signs out active sessions, but please also update ADMIN_PASSWORD in Settings → Secrets if you want the server override to match.',
+  adminReloginNowBtn: 'Sign Out & Sign In Again',
+  adminRequiresReloginNotice: 'Your previous sessions have been revoked for security.',
+  adminSendResetLinkBtn: 'Send Reset Link',
 };
 
 const hi: TranslationStrings = {
@@ -394,6 +440,29 @@ const hi: TranslationStrings = {
   activeInventoryTitle: 'सक्रिय दवा सूची',
   stockActivityTitle: 'स्टॉक गतिविधि लॉग',
   refill: 'रिफिल',
+  adminSettingsTab: 'सेटिंग्स',
+  adminSecurityTitle: 'खाता सुरक्षा और पासवर्ड',
+  adminChangePasswordSubtitle: 'अपना एडमिनिस्ट्रेटर पासवर्ड बदलें। बदलाव के बाद सभी सक्रिय सत्र साइन आउट कर दिए जाएंगे।',
+  currentPasswordLabel: 'वर्तमान पासवर्ड',
+  newPasswordLabel: 'नया पासवर्ड',
+  confirmNewPasswordLabel: 'नए पासवर्ड की पुष्टि करें',
+  updatePasswordBtn: 'पासवर्ड अपडेट करें',
+  updatingPasswordBtn: 'अपडेट हो रहा है…',
+  showPasswordLabel: 'पासवर्ड दिखाएं',
+  hidePasswordLabel: 'पासवर्ड छिपाएं',
+  adminForgotPasswordLink: 'पासवर्ड भूल गए?',
+  adminForgotPasswordTitle: 'एडमिन पासवर्ड रीसेट',
+  adminForgotPasswordSubtitle: 'रीसेट लिंक प्राप्त करने के लिए अपना पंजीकृत एडमिन Gmail या ईमेल पता दर्ज करें।',
+  adminForgotPasswordNeutral: 'यदि इस ईमेल के लिए कोई एडमिन खाता मौजूद है, तो पासवर्ड रीसेट लिंक भेज दिया गया है।',
+  adminResetReturnedNotice: 'यदि आपने ईमेल द्वारा पासवर्ड रीसेट पूरा कर लिया है, तो अपने नए एडमिन पासवर्ड से साइन इन करें।',
+  adminWrongCurrentPassword: 'आपका वर्तमान पासवर्ड गलत है। कृपया पुनः प्रयास करें।',
+  adminPasswordUpdatedRelogin: 'एडमिनिस्ट्रेटर पासवर्ड सफलतापूर्वक अपडेट हो गया। कृपया नए पासवर्ड से दोबारा साइन इन करें।',
+  adminPasswordSameAsCurrent: 'नया पासवर्ड आपके वर्तमान पासवर्ड से अलग होना चाहिए।',
+  adminPasswordMismatch: 'नया पासवर्ड और पुष्टि पासवर्ड मेल नहीं खाते।',
+  adminEnvOverrideNote: 'नोट: सर्वर-साइड ADMIN_PASSWORD सीक्रेट अभी सक्रिय है। यहां पासवर्ड बदलने से नया डेटाबेस पासवर्ड सेव होता है और सत्र समाप्त होते हैं, लेकिन सर्वर ओवरराइड मिलाने के लिए Settings → Secrets में ADMIN_PASSWORD भी अपडेट करें।',
+  adminReloginNowBtn: 'साइन आउट करें और फिर साइन इन करें',
+  adminRequiresReloginNotice: 'सुरक्षा के लिए आपके पुराने सभी सत्र रद्द कर दिए गए हैं।',
+  adminSendResetLinkBtn: 'रीसेट लिंक भेजें',
 };
 
 const kn: TranslationStrings = {
@@ -523,6 +592,29 @@ const kn: TranslationStrings = {
   activeInventoryTitle: 'ಸಕ್ರಿಯ ಔಷಧ ದಾಸ್ತಾನು',
   stockActivityTitle: 'ಸ್ಟಾಕ್ ಚಟುವಟಿಕೆ ಲಾಗ್',
   refill: 'ರೀಫಿಲ್',
+  adminSettingsTab: 'ಸೆಟ್ಟಿಂಗ್‌ಗಳು',
+  adminSecurityTitle: 'ಖಾತೆ ಭದ್ರತೆ ಮತ್ತು ಪಾಸ್‌ವರ್ಡ್',
+  adminChangePasswordSubtitle: 'ನಿಮ್ಮ ನಿರ್ವಾಹಕ ಪಾಸ್‌ವರ್ಡ್ ಅನ್ನು ನವೀಕರಿಸಿ. ಬದಲಾವಣೆಯ ನಂತರ ಎಲ್ಲಾ ಸಕ್ರಿಯ ಸೆಷನ್‌ಗಳು ಸೈನ್ ಔಟ್ ಆಗುತ್ತವೆ.',
+  currentPasswordLabel: 'ಪ್ರಸ್ತುತ ಪಾಸ್‌ವರ್ಡ್',
+  newPasswordLabel: 'ಹೊಸ ಪಾಸ್‌ವರ್ಡ್',
+  confirmNewPasswordLabel: 'ಹೊಸ ಪಾಸ್‌ವರ್ಡ್ ದೃಢೀಕರಿಸಿ',
+  updatePasswordBtn: 'ಪಾಸ್‌ವರ್ಡ್ ನವೀಕರಿಸಿ',
+  updatingPasswordBtn: 'ನವೀಕರಿಸಲಾಗುತ್ತಿದೆ…',
+  showPasswordLabel: 'ಪಾಸ್‌ವರ್ಡ್ ತೋರಿಸಿ',
+  hidePasswordLabel: 'ಪಾಸ್‌ವರ್ಡ್ ಮರೆಮಾಡಿ',
+  adminForgotPasswordLink: 'ಪಾಸ್‌ವರ್ಡ್ ಮರೆತಿರಾ?',
+  adminForgotPasswordTitle: 'ಅಡ್ಮಿನ್ ಪಾಸ್‌ವರ್ಡ್ ರೀಸೆಟ್',
+  adminForgotPasswordSubtitle: 'ರೀಸೆಟ್ ಲಿಂಕ್ ಪಡೆಯಲು ನಿಮ್ಮ ನೋಂದಾಯಿತ ಅಡ್ಮಿನ್ Gmail ಅಥವಾ ಇಮೇಲ್ ವಿಳಾಸವನ್ನು ನಮೂದಿಸಿ.',
+  adminForgotPasswordNeutral: 'ಈ ಇಮೇಲ್‌ಗೆ ಅಡ್ಮಿನ್ ಖಾತೆ ಇದ್ದರೆ, ಪಾಸ್‌ವರ್ಡ್ ರೀಸೆಟ್ ಲಿಂಕ್ ಕಳುಹಿಸಲಾಗಿದೆ.',
+  adminResetReturnedNotice: 'ನೀವು ಇಮೇಲ್ ಮೂಲಕ ಪಾಸ್‌ವರ್ಡ್ ರೀಸೆಟ್ ಪೂರ್ಣಗೊಳಿಸಿದ್ದರೆ, ನಿಮ್ಮ ಹೊಸ ಅಡ್ಮಿನ್ ಪಾಸ್‌ವರ್ಡ್‌ನೊಂದಿಗೆ ಸೈನ್ ಇನ್ ಮಾಡಿ.',
+  adminWrongCurrentPassword: 'ನಿಮ್ಮ ಪ್ರಸ್ತುತ ಪಾಸ್‌ವರ್ಡ್ ತಪ್ಪಾಗಿದೆ. ದಯವಿಟ್ಟು ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.',
+  adminPasswordUpdatedRelogin: 'ನಿರ್ವಾಹಕ ಪಾಸ್‌ವರ್ಡ್ ಯಶಸ್ವಿಯಾಗಿ ನವೀಕರಿಸಲಾಗಿದೆ. ದಯವಿಟ್ಟು ಹೊಸ ಪಾಸ್‌ವರ್ಡ್‌ನೊಂದಿಗೆ ಮತ್ತೆ ಸೈನ್ ಇನ್ ಮಾಡಿ.',
+  adminPasswordSameAsCurrent: 'ಹೊಸ ಪಾಸ್‌ವರ್ಡ್ ಪ್ರಸ್ತುತ ಪಾಸ್‌ವರ್ಡ್‌ಗಿಂತ ಭಿನ್ನವಾಗಿರಬೇಕು.',
+  adminPasswordMismatch: 'ಹೊಸ ಪಾಸ್‌ವರ್ಡ್ ಮತ್ತು ದೃಢೀಕರಣ ಪಾಸ್‌ವರ್ಡ್ ಹೊಂದಿಕೆಯಾಗುತ್ತಿಲ್ಲ.',
+  adminEnvOverrideNote: 'ಗಮನಿಸಿ: ಸರ್ವರ್-ಸೈಡ್ ADMIN_PASSWORD ಸೀಕ್ರೆಟ್ ಪ್ರಸ್ತುತ ಸಕ್ರಿಯವಾಗಿದೆ. ಇಲ್ಲಿ ಬದಲಾಯಿಸಿದರೆ ಹೊಸ ಡೇಟಾಬೇಸ್ ಪಾಸ್‌ವರ್ಡ್ ಉಳಿಸಲಾಗುತ್ತದೆ ಮತ್ತು ಸೆಷನ್‌ಗಳು ರದ್ದಾಗುತ್ತವೆ; ಸರ್ವರ್ ಓವರ್‌ರೈಡ್ ಹೊಂದಿಸಲು Settings → Secrets ನಲ್ಲಿ ADMIN_PASSWORD ಅನ್ನೂ ನವೀಕರಿಸಿ.',
+  adminReloginNowBtn: 'ಸೈನ್ ಔಟ್ ಮಾಡಿ ಮತ್ತೆ ಸೈನ್ ಇನ್ ಮಾಡಿ',
+  adminRequiresReloginNotice: 'ಭದ್ರತೆಗಾಗಿ ನಿಮ್ಮ ಹಳೆಯ ಸೆಷನ್‌ಗಳನ್ನು ರದ್ದುಗೊಳಿಸಲಾಗಿದೆ.',
+  adminSendResetLinkBtn: 'ರೀಸೆಟ್ ಲಿಂಕ್ ಕಳುಹಿಸಿ',
 };
 
 const DICT: Record<AppLanguage, TranslationStrings> = { en, hi, kn };

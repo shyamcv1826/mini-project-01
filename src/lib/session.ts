@@ -19,6 +19,7 @@ export interface SessionPayload {
   uid: string;
   email: string;
   role: SessionRole;
+  portal?: 'patient' | 'admin';
   iatMs: number;
   exp: number;
   jti: string;

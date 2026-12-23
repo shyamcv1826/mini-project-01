@@ -5,7 +5,7 @@ import { apiFetch } from '../lib/api.ts';
 import { getTodayISO } from '../lib/utils.ts';
 import { getDefaultDosageLimitForMedicine, getExpiryStatus } from '../lib/safety.ts';
 import { formatTemplate, useLanguage } from '../lib/i18n.ts';
-import { PILL_IMAGES, resolveMedicineImage } from '../lib/medicineImages.ts';
+import { resolveMedicineImage } from '../lib/medicineImages.ts';
 import { MedicineImage } from './MedicineImage.tsx';
 
 interface AddReminderModalProps {
@@ -49,7 +49,7 @@ export function AddReminderModal({
   const [totalQuantity, setTotalQuantity] = useState('30');
   const [currentStock, setCurrentStock] = useState('30');
   const [lowStockThreshold, setLowStockThreshold] = useState('5');
-  const [imageUrl, setImageUrl] = useState<string>(PILL_IMAGES[0].url);
+  const [imageUrl, setImageUrl] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -117,7 +117,7 @@ export function AddReminderModal({
       setTotalQuantity('30');
       setCurrentStock('30');
       setLowStockThreshold('5');
-      setImageUrl(PILL_IMAGES[0].url);
+      setImageUrl('');
     }
   }, [editReminder, prefillMedicine, draftMedicineName, open]);
 
@@ -509,28 +509,30 @@ export function AddReminderModal({
           )}
 
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">Pill / form image</label>
-            <div className="grid grid-cols-5 gap-2">
-              {PILL_IMAGES.map((img) => (
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">Medicine image preview</label>
+            <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+              <MedicineImage
+                src={imageUrl || null}
+                alt={medicineName || dosageForm || 'Medicine'}
+                dosageForm={dosageForm}
+                className="h-14 w-20 shrink-0 rounded-lg border border-slate-200"
+              />
+              <div className="min-w-0 flex-1 text-[11px] text-slate-600">
+                {imageUrl ? (
+                  <p className="font-medium text-slate-800">Showing this medicine&apos;s unique catalog photo.</p>
+                ) : (
+                  <p>No photo assigned yet — displaying a neutral placeholder with the medicine name and form icon.</p>
+                )}
+              </div>
+              {imageUrl && (
                 <button
-                  key={img.url}
                   type="button"
-                  onClick={() => setImageUrl(img.url)}
-                  className={`flex flex-col items-center rounded-lg border p-1 transition-all cursor-pointer ${
-                    imageUrl === img.url
-                      ? 'border-teal-600 bg-teal-50/50 ring-2 ring-teal-600/25'
-                      : 'border-slate-200 hover:border-slate-300'
-                  }`}
+                  onClick={() => setImageUrl('')}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer shrink-0"
                 >
-                  <MedicineImage
-                    src={img.url}
-                    alt={img.label}
-                    dosageForm={img.form}
-                    className="h-10 w-full rounded"
-                  />
-                  <span className="mt-1 text-[10px] font-medium text-slate-600">{img.label}</span>
+                  Clear
                 </button>
-              ))}
+              )}
             </div>
           </div>
 

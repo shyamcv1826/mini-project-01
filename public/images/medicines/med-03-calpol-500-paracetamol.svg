@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 300" width="480" height="300" role="img" aria-label="Calpol 500 (Paracetamol)">
+  <defs>
+    <linearGradient id="bg-2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="hsl(230, 52%, 96%)"/>
+      <stop offset="100%" stop-color="hsl(230, 42%, 91%)"/>
+    </linearGradient>
+    <pattern id="dots-2" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="hsl(230, 68%, 32%)" fill-opacity="0.07"/>
+    </pattern>
+  </defs>
+  <rect width="480" height="300" rx="20" fill="url(#bg-2)"/>
+  <rect width="480" height="300" rx="20" fill="url(#dots-2)"/>
+  <rect x="0" y="0" width="480" height="14" rx="4" fill="hsl(230, 68%, 32%)"/>
+  <rect x="0" y="10" width="160" height="4" fill="hsl(283, 70%, 46%)"/>
+  <circle cx="388" cy="148" r="96" fill="#FFFFFF" fill-opacity="0.62"/>
+  <circle cx="388" cy="148" r="76" fill="hsl(230, 68%, 32%)" fill-opacity="0.06"/>
+  
+      <g transform="translate(382, 146)">
+        <circle cx="-24" cy="-16" r="42" fill="#FFFFFF" stroke="hsl(230, 68%, 32%)" stroke-width="3"/>
+        <circle cx="-24" cy="-16" r="34" fill="hsl(94, 58%, 50%)" fill-opacity="0.9"/>
+        <line x1="-54" y1="-16" x2="6" y2="-16" stroke="rgba(255,255,255,0.75)" stroke-width="3"/>
+        <circle cx="34" cy="30" r="32" fill="#FFFFFF" stroke="hsl(230, 68%, 32%)" stroke-width="2.5"/>
+        <circle cx="34" cy="30" r="24" fill="hsl(283, 70%, 46%)"/>
+        <line x1="14" y1="30" x2="54" y2="30" stroke="rgba(255,255,255,0.75)" stroke-width="2.5"/>
+      </g>
+    
+  <rect x="34" y="42" width="142" height="24" rx="6" fill="hsl(230, 68%, 32%)" fill-opacity="0.12"/>
+  <text x="44" y="58" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" font-weight="700" letter-spacing="0.6" fill="hsl(230, 68%, 32%)">TABLET · 500 mg</text>
+  <text x="34" y="122" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="25" font-weight="800" fill="hsl(230, 38%, 16%)">Calpol 500</text><text x="34" y="153" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="25" font-weight="800" fill="hsl(230, 38%, 16%)">(Paracetamol)</text>
+  <text x="34" y="186" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="600" fill="hsl(230, 18%, 42%)">Paracetamol IP 500 mg</text>
+  <line x1="34" y1="242" x2="296" y2="242" stroke="hsl(230, 68%, 32%)" stroke-opacity="0.16" stroke-width="1.5"/>
+  <text x="34" y="264" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="700" fill="hsl(230, 68%, 32%)">Fever &amp; Pain Relief</text>
+  <text x="34" y="281" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="10.5" font-weight="500" fill="hsl(230, 18%, 42%)">GSK Pharma · Pack of 15</text>
+  <rect x="394" y="256" width="62" height="22" rx="6" fill="hsl(230, 68%, 32%)"/>
+  <text x="425" y="271" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5" font-weight="700" fill="#FFFFFF">MB-003</text>
+</svg>

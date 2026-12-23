@@ -18,6 +18,7 @@ export const users = pgTable('users', {
   phone: text('phone'),
   passwordHash: text('password_hash'),
   name: text('name').notNull(),
+  age: integer('age'),
   role: text('role').notNull().default('PATIENT'), // 'PATIENT' | 'DOCTOR' | 'ADMIN'
   status: text('status').notNull().default('ACTIVE'), // 'ACTIVE' | 'SUSPENDED'
   emailVerified: boolean('email_verified').notNull().default(false),
@@ -266,6 +267,25 @@ export const systemSettings = pgTable('system_settings', {
   key: text('key').primaryKey(),
   value: text('value').notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const healthRecords = pgTable('health_records', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  title: text('title').notNull(),
+  category: text('category').notNull().default('Report'), // 'Lab Report' | 'Imaging' | 'Discharge Summary' | 'Vaccination' | 'Prescription' | 'Report'
+  recordDate: text('record_date').notNull(), // YYYY-MM-DD
+  doctorOrLab: text('doctor_or_lab'),
+  notes: text('notes'),
+  fileName: text('file_name').notNull(),
+  fileMimeType: text('file_mime_type').notNull(),
+  fileSize: integer('file_size').notNull(),
+  fileDataUrl: text('file_data_url').notNull(),
+  storageRef: text('storage_ref'),
+  source: text('source').notNull().default('upload'), // 'camera' | 'upload'
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 export const usersRelations = relations(users, ({ one, many }) => ({

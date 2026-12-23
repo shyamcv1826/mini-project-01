@@ -25,6 +25,7 @@ export interface AppUser {
   username?: string | null;
   phone: string | null;
   name: string;
+  age?: number | null;
   role: UserRole;
   status?: 'ACTIVE' | 'SUSPENDED';
   emailVerified?: boolean;
@@ -77,11 +78,29 @@ export interface Prescription {
 export interface DoseLog {
   id: number;
   reminderId: number;
+  medicineName?: string;
   scheduledDate: string;
   scheduledTime: string;
   status: 'TAKEN' | 'SKIPPED' | 'SNOOZED';
   snoozedUntil: string | null;
   loggedAt: string;
+}
+
+export interface HealthRecord {
+  id: number;
+  userId: number;
+  title: string;
+  category: string;
+  recordDate: string;
+  doctorOrLab: string | null;
+  notes: string | null;
+  fileName: string;
+  fileMimeType: string;
+  fileSize: number;
+  fileDataUrl: string;
+  storageRef: string | null;
+  source: 'camera' | 'upload';
+  createdAt: string;
 }
 
 export interface Reminder {

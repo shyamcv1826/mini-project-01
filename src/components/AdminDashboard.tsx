@@ -18,7 +18,6 @@ import {
   Printer,
   CheckCircle2,
   XCircle,
-  IndianRupee,
   RefreshCw,
   ShieldAlert,
   Upload,
@@ -27,31 +26,50 @@ import {
   Check,
   ChevronDown,
   ClipboardList,
+  Lock,
+  EyeOff,
+  AlertCircle,
+  UserCircle2,
+  Mail,
 } from 'lucide-react';
 import type { AppUser, Medicine, OrderStatus } from '../types.ts';
 import { apiFetch, getSessionToken } from '../lib/api.ts';
+import { reauthenticateAndUpdateFirebasePassword, sendFirebaseAdminPasswordReset } from '../lib/firebase.ts';
+import { formatPasswordViolationsError, validatePasswordPolicy } from '../lib/validation.ts';
 import { useLanguage } from '../lib/i18n.ts';
 import { compressImageForScan } from '../lib/imageCompression.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { MedicineImage } from './MedicineImage.tsx';
 
-type AdminTab = 'overview' | 'medicines' | 'orders' | 'prescriptions' | 'customers' | 'analytics';
+type AdminTab = 'overview' | 'medicines' | 'orders' | 'prescriptions' | 'customers' | 'analytics' | 'profile';
 
 interface AdminDashboardProps {
   user: AppUser;
+  onUserUpdated?: (user: AppUser) => void;
   onSignOut: () => void;
 }
 
-interface SalesPoint {
+interface CustomerPoint {
   label: string;
-  sales: number;
-  orders: number;
+  date?: string;
+  customers: number;
+  activeOrders: number;
+}
+
+interface AdminDoseLogPreview {
+  id: number;
+  medicineName: string;
+  scheduledDate: string;
+  scheduledTime: string;
+  status: string;
+  loggedAt: string;
+  patientName: string;
 }
 
 interface AdminNotification {
   id: string;
-  type: 'ORDER' | 'PRESCRIPTION' | 'LOW_STOCK' | 'EXPIRY';
+  type: 'ORDER' | 'PRESCRIPTION' | 'LOW_STOCK';
   title: string;
   detail: string;
   createdAt: string;
@@ -65,18 +83,16 @@ interface OverviewPayload {
     registeredCustomers: number;
     pendingPrescriptions: number;
     lowStockMedicines: number;
-    expiringMedicines: number;
-    totalSales: number;
   };
   charts: {
-    dailySales: SalesPoint[];
-    weeklySales: SalesPoint[];
-    monthlySales: SalesPoint[];
+    dailyCustomers: CustomerPoint[];
+    weeklyCustomers: CustomerPoint[];
+    monthlyCustomers: CustomerPoint[];
     stockByCategory: Array<{ category: string; count: number }>;
   };
-  topMedicines: Array<{ medicineName: string; orders: number; quantity: number; revenue: number }>;
+  topMedicines: Array<{ medicineName: string; orders: number; quantity: number }>;
   lowStockPreview: Medicine[];
-  expiringPreview: Medicine[];
+  recentDoseLogs?: AdminDoseLogPreview[];
   notifications: AdminNotification[];
 }
 
@@ -181,32 +197,81 @@ function statusBadgeClasses(status: string): string {
   }
 }
 
-function SimpleBarChart({ points, valuePrefix = '₹' }: { points: SalesPoint[]; valuePrefix?: string }) {
-  const maxVal = Math.max(100, ...points.map((p) => p.sales));
+function CustomerActivityChart({ points }: { points: CustomerPoint[] }) {
+  const [activeIdx, setActiveIdx] = useState<number | null>(null);
+  const maxVal = Math.max(2, ...points.flatMap((p) => [p.customers, p.activeOrders]));
+  const activePoint = activeIdx !== null ? points[activeIdx] : null;
+
   return (
-    <div className="w-full">
-      <div className="flex items-end gap-2 sm:gap-3 h-48 pt-6 pb-2 px-1 border-b border-slate-200">
-        {points.map((pt) => {
-          const pct = Math.max(4, Math.round((pt.sales / maxVal) * 100));
+    <div className="w-full" onMouseLeave={() => setActiveIdx(null)}>
+      <div className="min-h-[30px] mb-2 flex flex-wrap items-center justify-between gap-2">
+        {activePoint ? (
+          <div
+            role="status"
+            className="inline-flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded-lg border border-teal-200 bg-teal-50/90 px-3 py-1 text-xs font-medium text-[#0F172A]"
+          >
+            <span className="font-bold">{activePoint.date || activePoint.label}</span>
+            <span className="text-[#0D9488] font-semibold tabular-nums">
+              New Customers: {activePoint.customers}
+            </span>
+            <span className="text-indigo-700 font-semibold tabular-nums">
+              Active Orders: {activePoint.activeOrders}
+            </span>
+          </div>
+        ) : (
+          <span className="text-[11px] text-slate-400">Tap or hover a bar for exact customer &amp; order counts</span>
+        )}
+        <div className="flex items-center gap-3 text-[11px] text-slate-600 font-medium">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-[#0D9488]" />
+            <span>Customers</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-indigo-500" />
+            <span>Orders</span>
+          </span>
+        </div>
+      </div>
+
+      <div className="flex items-end gap-1.5 sm:gap-3 h-48 pt-4 pb-1 px-1 border-b border-slate-200">
+        {points.map((pt, idx) => {
+          const custPct = pt.customers > 0 ? Math.max(10, Math.round((pt.customers / maxVal) * 100)) : 5;
+          const ordPct = pt.activeOrders > 0 ? Math.max(10, Math.round((pt.activeOrders / maxVal) * 100)) : 5;
+          const isSelected = activeIdx === idx;
           return (
-            <div key={pt.label} className="flex-1 min-w-0 flex flex-col items-center justify-end h-full group">
-              <span className="text-[10px] font-semibold text-slate-600 mb-1 truncate max-w-full">
-                {pt.sales > 0 ? `${valuePrefix}${pt.sales.toLocaleString('en-IN')}` : '—'}
-              </span>
-              <div
-                className="w-full max-w-[44px] rounded-t-lg bg-gradient-to-t from-[#0D9488] to-teal-400 transition-all group-hover:from-[#0F172A] group-hover:to-[#0D9488]"
-                style={{ height: `${pt.sales > 0 ? pct : 6}%` }}
-                title={`${pt.label}: ${valuePrefix}${pt.sales} (${pt.orders} orders)`}
-              />
-            </div>
+            <button
+              key={`${pt.label}-${idx}`}
+              type="button"
+              aria-label={`${pt.label}: ${pt.customers} customers, ${pt.activeOrders} orders`}
+              onMouseEnter={() => setActiveIdx(idx)}
+              onFocus={() => setActiveIdx(idx)}
+              onClick={() => setActiveIdx((prev) => (prev === idx ? null : idx))}
+              onTouchStart={() => setActiveIdx(idx)}
+              className={`flex-1 min-w-0 flex flex-col items-center justify-end h-full rounded-t-lg px-0.5 transition-all cursor-pointer focus:outline-none ${
+                isSelected ? 'bg-teal-50/80 ring-1 ring-teal-300' : 'hover:bg-slate-50'
+              } ${activeIdx !== null && !isSelected ? 'opacity-50' : 'opacity-100'}`}
+            >
+              <div className="flex items-end justify-center gap-1 w-full h-full">
+                <div
+                  className="w-3 sm:w-4 max-w-[18px] rounded-t-md bg-gradient-to-t from-[#0D9488] to-teal-400 transition-all"
+                  style={{ height: `${custPct}%` }}
+                />
+                <div
+                  className="w-3 sm:w-4 max-w-[18px] rounded-t-md bg-gradient-to-t from-indigo-600 to-indigo-400 transition-all"
+                  style={{ height: `${ordPct}%` }}
+                />
+              </div>
+            </button>
           );
         })}
       </div>
-      <div className="flex gap-2 sm:gap-3 pt-2 px-1">
-        {points.map((pt) => (
-          <div key={pt.label} className="flex-1 min-w-0 text-center">
-            <p className="text-[10px] sm:text-[11px] font-medium text-slate-500 truncate">{pt.label}</p>
-            <p className="text-[10px] text-slate-400">{pt.orders} ord</p>
+      <div className="flex gap-1.5 sm:gap-3 pt-2 px-1">
+        {points.map((pt, idx) => (
+          <div key={`${pt.label}-${idx}`} className="flex-1 min-w-0 text-center">
+            <p className={`text-[10px] sm:text-[11px] truncate ${activeIdx === idx ? 'font-bold text-[#0F172A]' : 'font-medium text-slate-500'}`}>
+              {pt.label}
+            </p>
+            <p className="text-[10px] text-slate-400 tabular-nums">{pt.customers} cust</p>
           </div>
         ))}
       </div>
@@ -214,8 +279,8 @@ function SimpleBarChart({ points, valuePrefix = '₹' }: { points: SalesPoint[];
   );
 }
 
-export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
-  const { language, setLanguage } = useLanguage();
+export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboardProps) {
+  const { language, t, setLanguage } = useLanguage();
   const [tab, setTab] = useState<AdminTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
@@ -224,6 +289,32 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
   const [toast, setToast] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Admin Change Password state
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showCurrentPw, setShowCurrentPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmPw, setShowConfirmPw] = useState(false);
+  const [pwSubmitting, setPwSubmitting] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwSuccess, setPwSuccess] = useState<{ message: string; envOverrideActive: boolean } | null>(null);
+  const [pwTouched, setPwTouched] = useState(false);
+  const [sendingResetLink, setSendingResetLink] = useState(false);
+  const [resetLinkStatus, setResetLinkStatus] = useState<string | null>(null);
+
+  // Admin Profile (Full Name & Age) state
+  const [profileName, setProfileName] = useState(user.name || '');
+  const [profileAge, setProfileAge] = useState(user.age != null ? String(user.age) : '');
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setProfileName(user.name || '');
+    setProfileAge(user.age != null ? String(user.age) : '');
+  }, [user.name, user.age]);
 
   // Live DB states
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
@@ -247,10 +338,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
     category: '',
     dosageForm: 'Tablet',
     strength: '',
-    manufacturer: '',
     usedFor: '',
-    price: '',
-    isRxRequired: false,
     imageUrl: '',
   });
 
@@ -338,15 +426,10 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
         (m) =>
           m.name.toLowerCase().includes(q) ||
           m.category.toLowerCase().includes(q) ||
-          m.manufacturer.toLowerCase().includes(q) ||
           m.genericName.toLowerCase().includes(q),
       );
     }
-    list.sort((a, b) => {
-      if (medSort === 'price_desc') return (b.price ?? 0) - (a.price ?? 0);
-      if (medSort === 'price_asc') return (a.price ?? 0) - (b.price ?? 0);
-      return a.name.localeCompare(b.name);
-    });
+    list.sort((a, b) => a.name.localeCompare(b.name));
     return list;
   }, [medicines, medCategory, globalSearch, medSort]);
 
@@ -399,10 +482,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
       category: '',
       dosageForm: 'Tablet',
       strength: '',
-      manufacturer: '',
       usedFor: '',
-      price: '',
-      isRxRequired: false,
       imageUrl: '',
     });
     setMedModalOpen(true);
@@ -417,10 +497,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
       category: m.category || '',
       dosageForm: m.dosageForm || 'Tablet',
       strength: m.strength || '',
-      manufacturer: m.manufacturer || '',
       usedFor: m.usedFor || '',
-      price: m.price ? String(m.price) : '',
-      isRxRequired: m.isRxRequired,
       imageUrl: m.imageUrl || '',
     });
     setMedModalOpen(true);
@@ -451,10 +528,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
         category: medForm.category.trim() || undefined,
         dosageForm: medForm.dosageForm || undefined,
         strength: medForm.strength.trim() || undefined,
-        manufacturer: medForm.manufacturer.trim() || undefined,
         usedFor: medForm.usedFor.trim() || undefined,
-        price: medForm.price.trim() === '' ? undefined : Number(medForm.price),
-        isRxRequired: medForm.isRxRequired,
         imageUrl: medForm.imageUrl || undefined,
       };
       if (editingMed) {
@@ -533,7 +607,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
     }
   };
 
-  const handleExportCsv = async (type: 'inventory' | 'orders' | 'sales') => {
+  const handleExportCsv = async (type: 'inventory' | 'orders' | 'customers') => {
     try {
       const token = getSessionToken();
       const res = await fetch(`/api/admin/reports/export?type=${type}&format=csv`, {
@@ -556,6 +630,104 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
     }
   };
 
+  const handleAdminChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setPwError(null);
+    setPwSuccess(null);
+
+    if (!currentPassword) {
+      setPwError(t.currentPasswordLabel + ' is required.');
+      return;
+    }
+    setPwTouched(true);
+    const violationErr = formatPasswordViolationsError(newPassword);
+    if (violationErr) {
+      setPwError(violationErr);
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPwError(t.adminPasswordMismatch);
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setPwError(t.adminPasswordSameAsCurrent);
+      return;
+    }
+
+    setPwSubmitting(true);
+    try {
+      // 1) If the admin is also signed into Firebase with Email/Password, re-authenticate and update Firebase Auth first
+      const fbResult = await reauthenticateAndUpdateFirebasePassword(currentPassword, newPassword);
+      if (fbResult.attempted && !fbResult.updated) {
+        if (
+          fbResult.errorCode === 'auth/wrong-password' ||
+          fbResult.errorCode === 'auth/invalid-credential'
+        ) {
+          setPwError(t.adminWrongCurrentPassword);
+          return;
+        }
+        if (fbResult.errorCode === 'auth/too-many-requests') {
+          setPwError('Too many failed attempts. Please wait a moment and try again.');
+          return;
+        }
+        if (fbResult.errorCode === 'auth/weak-password') {
+          setPwError('Please choose a stronger password that meets all requirements.');
+          return;
+        }
+        setPwError('Could not verify your current password. Please try again.');
+        return;
+      }
+
+      // 2) Update backend password hash, enforce reuse history, log audit event, and revoke all active sessions
+      const res = await apiFetch<{
+        changed: boolean;
+        requiresRelogin: boolean;
+        envOverrideActive: boolean;
+        message: string;
+      }>('/api/admin/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword, newPassword, confirmNewPassword }),
+      });
+
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setPwSuccess({
+        message: t.adminPasswordUpdatedRelogin || res.message,
+        envOverrideActive: Boolean(res.envOverrideActive),
+      });
+      showToast(t.adminPasswordUpdatedRelogin);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to update administrator password.';
+      if (/current password is incorrect/i.test(msg)) {
+        setPwError(t.adminWrongCurrentPassword);
+      } else {
+        setPwError(msg);
+      }
+    } finally {
+      setPwSubmitting(false);
+    }
+  };
+
+  const handleSendAdminProfileResetLink = async () => {
+    setSendingResetLink(true);
+    setResetLinkStatus(null);
+    try {
+      const targetEmail = user.email.trim().toLowerCase();
+      await sendFirebaseAdminPasswordReset(targetEmail).catch(() => undefined);
+      const res = await apiFetch<{ message: string }>(
+        '/api/admin/forgot-password',
+        { method: 'POST', body: JSON.stringify({ email: targetEmail }) },
+        { requireAuth: false },
+      );
+      setResetLinkStatus(res.message || t.adminForgotPasswordNeutral);
+    } catch (err) {
+      setResetLinkStatus(err instanceof Error ? err.message : 'Unable to send reset link right now.');
+    } finally {
+      setSendingResetLink(false);
+    }
+  };
+
   const navItems: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'medicines', label: 'Medicines', icon: Pill },
@@ -563,14 +735,15 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
     { id: 'prescriptions', label: 'Prescriptions', icon: FileCheck2, badge: overview?.kpis.pendingPrescriptions ?? 0 },
     { id: 'customers', label: 'Customers', icon: Users },
     { id: 'analytics', label: 'Analytics & Reports', icon: BarChart3 },
+    { id: 'profile', label: 'Admin Profile', icon: UserCircle2 },
   ];
 
-  const activeSalesPoints =
+  const activeCustomerPoints =
     salesRange === 'daily'
-      ? overview?.charts.dailySales ?? []
+      ? overview?.charts.dailyCustomers ?? []
       : salesRange === 'weekly'
-        ? overview?.charts.weeklySales ?? []
-        : overview?.charts.monthlySales ?? [];
+        ? overview?.charts.weeklyCustomers ?? []
+        : overview?.charts.monthlyCustomers ?? [];
 
   const renderSidebar = () => (
     <div className="flex h-full flex-col bg-[#0F172A] text-slate-100">
@@ -827,17 +1000,53 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
           {/* ================= TAB 1: OVERVIEW ================= */}
           {tab === 'overview' && (
             <div className="space-y-6">
-              <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3 sm:gap-4">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                 {[
-                  { label: 'Total Medicines', value: overview?.kpis.totalMedicines ?? 0, icon: Pill, tone: 'text-[#0D9488] bg-teal-50' },
-                  { label: 'Total Orders', value: overview?.kpis.totalOrders ?? 0, icon: ShoppingBag, tone: 'text-blue-700 bg-blue-50' },
-                  { label: 'Customers', value: overview?.kpis.registeredCustomers ?? 0, icon: Users, tone: 'text-indigo-700 bg-indigo-50' },
-                  { label: 'Pending Rx', value: overview?.kpis.pendingPrescriptions ?? 0, icon: FileCheck2, tone: 'text-amber-700 bg-amber-50' },
-                  { label: 'Total Sales', value: `₹${(overview?.kpis.totalSales ?? 0).toLocaleString('en-IN')}`, icon: IndianRupee, tone: 'text-emerald-700 bg-emerald-50' },
+                  {
+                    label: 'Total Medicines',
+                    value: overview?.kpis.totalMedicines ?? 0,
+                    icon: Pill,
+                    tone: 'text-[#0D9488] bg-teal-50',
+                    onClick: () => {
+                      setMedCategory('ALL');
+                      setMedSort('name_asc');
+                      setTab('medicines');
+                    },
+                    hint: 'View all details →',
+                  },
+                  {
+                    label: 'Total Orders',
+                    value: overview?.kpis.totalOrders ?? 0,
+                    icon: ShoppingBag,
+                    tone: 'text-blue-700 bg-blue-50',
+                    onClick: () => setTab('orders'),
+                    hint: 'Manage orders →',
+                  },
+                  {
+                    label: 'Customers',
+                    value: overview?.kpis.registeredCustomers ?? 0,
+                    icon: Users,
+                    tone: 'text-indigo-700 bg-indigo-50',
+                    onClick: () => setTab('customers'),
+                    hint: 'View directory →',
+                  },
+                  {
+                    label: 'Pending Rx',
+                    value: overview?.kpis.pendingPrescriptions ?? 0,
+                    icon: FileCheck2,
+                    tone: 'text-amber-700 bg-amber-50',
+                    onClick: () => setTab('prescriptions'),
+                    hint: 'Review queue →',
+                  },
                 ].map((kpi) => {
                   const Icon = kpi.icon;
                   return (
-                    <div key={kpi.label} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-2">
+                    <button
+                      key={kpi.label}
+                      type="button"
+                      onClick={kpi.onClick}
+                      className="text-left rounded-2xl border border-slate-200 bg-white p-4 shadow-sm hover:border-[#0D9488]/60 hover:-translate-y-0.5 transition-all space-y-2 cursor-pointer"
+                    >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-semibold text-slate-500 truncate">{kpi.label}</span>
                         <span className={`p-1.5 rounded-lg ${kpi.tone}`}>
@@ -847,7 +1056,8 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                       <p className="font-display text-xl sm:text-2xl font-bold text-[#0F172A] tabular-nums">
                         {kpi.value}
                       </p>
-                    </div>
+                      <p className="text-[11px] font-medium text-[#0D9488]">{kpi.hint}</p>
+                    </button>
                   );
                 })}
               </div>
@@ -856,8 +1066,8 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 <div className="lg:col-span-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                     <div>
-                      <h2 className="font-display text-base font-bold text-[#0F172A]">Sales Overview (Last 7 Days)</h2>
-                      <p className="text-xs text-slate-500">Live PostgreSQL orders excluding cancelled</p>
+                      <h2 className="font-display text-base font-bold text-[#0F172A]">Customer Data Overview (Last 7 Days)</h2>
+                      <p className="text-xs text-slate-500">Live patient registrations &amp; active order volume</p>
                     </div>
                     <button
                       type="button"
@@ -867,7 +1077,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                       View full reports
                     </button>
                   </div>
-                  <SimpleBarChart points={overview?.charts.dailySales ?? []} />
+                  <CustomerActivityChart points={overview?.charts.dailyCustomers ?? []} />
                 </div>
 
                 <div className="lg:col-span-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
@@ -895,6 +1105,34 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                   </div>
                 </div>
               </div>
+
+              {/* Recent Patient Dose Logs */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+                <h2 className="font-display text-sm font-bold text-[#0F172A]">Recent Patient Dose Logs</h2>
+                {(overview?.recentDoseLogs ?? []).length === 0 ? (
+                  <p className="text-xs text-slate-500 py-4 text-center">No dose logs recorded yet.</p>
+                ) : (
+                  <ul className="divide-y divide-slate-100 text-xs">
+                    {overview!.recentDoseLogs!.slice(0, 8).map((dl) => (
+                      <li key={dl.id} className="py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900 truncate">{dl.medicineName}</p>
+                          <p className="text-[11px] text-slate-500 truncate">{dl.patientName} · {dl.scheduledDate} {dl.scheduledTime}</p>
+                        </div>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold shrink-0 ${
+                          dl.status === 'TAKEN'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : dl.status === 'SNOOZED'
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-slate-100 text-slate-700'
+                        }`}>
+                          {dl.status}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </div>
           )}
 
@@ -920,8 +1158,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                     className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium focus:border-[#0D9488] focus:outline-none"
                   >
                     <option value="name_asc">Sort: Name (A–Z)</option>
-                    <option value="price_asc">Sort: Price (Low–High)</option>
-                    <option value="price_desc">Sort: Price (High–Low)</option>
                   </select>
                 </div>
                 <button
@@ -942,8 +1178,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                         <th className="py-3 px-4 font-semibold">Medicine</th>
                         <th className="py-3 px-3 font-semibold">Category</th>
                         <th className="py-3 px-3 font-semibold">Form / Strength</th>
-                        <th className="py-3 px-3 font-semibold">Price</th>
-                        <th className="py-3 px-3 font-semibold">Rx</th>
                         <th className="py-3 px-4 text-right font-semibold">Actions</th>
                       </tr>
                     </thead>
@@ -952,29 +1186,17 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                         <tr key={m.id} className="hover:bg-slate-50/70">
                           <td className="py-3 px-4">
                             <div className="flex items-center gap-3 min-w-[200px]">
-                              <div className="h-10 w-10 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden shrink-0">
+                              <div className="h-10 w-14 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden shrink-0">
                                 <MedicineImage src={m.imageUrl} alt={m.name} dosageForm={m.dosageForm} className="h-full w-full" />
                               </div>
                               <div className="min-w-0">
                                 <p className="font-bold text-slate-900 truncate">{m.name}</p>
-                                <p className="text-[11px] text-slate-500 truncate">{m.manufacturer}</p>
+                                {m.genericName && <p className="text-[11px] text-slate-500 truncate">{m.genericName}</p>}
                               </div>
                             </div>
                           </td>
                           <td className="py-3 px-3 text-slate-700">{m.category}</td>
                           <td className="py-3 px-3 text-slate-600">{m.dosageForm} · {m.strength}</td>
-                          <td className="py-3 px-3 font-semibold tabular-nums">
-                            {m.price ? `₹${m.price}` : '—'}
-                          </td>
-                          <td className="py-3 px-3">
-                            <span
-                              className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                m.isRxRequired ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'
-                              }`}
-                            >
-                              {m.isRxRequired ? 'Rx' : 'OTC'}
-                            </span>
-                          </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
                             <button
                               type="button"
@@ -1266,11 +1488,11 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void handleExportCsv('sales')}
+                    onClick={() => void handleExportCsv('customers')}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Sales CSV
+                    Customers CSV
                   </button>
                   <button
                     type="button"
@@ -1294,14 +1516,14 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                   <h2 className="font-display text-base font-bold text-[#0F172A] mb-3 capitalize">
-                    {salesRange} Sales Performance
+                    {salesRange} Customers Graph
                   </h2>
-                  <SimpleBarChart points={activeSalesPoints} />
+                  <CustomerActivityChart points={activeCustomerPoints} />
                 </div>
                 <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
                   <h2 className="font-display text-base font-bold text-[#0F172A]">Top Ordered Medicines</h2>
                   {(overview?.topMedicines ?? []).length === 0 ? (
-                    <p className="text-xs text-slate-500 py-8 text-center">No sales recorded yet.</p>
+                    <p className="text-xs text-slate-500 py-8 text-center">No orders recorded yet.</p>
                   ) : (
                     <div className="space-y-2.5">
                       {overview!.topMedicines.map((tm, i) => (
@@ -1315,12 +1537,304 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                               <p className="text-[11px] text-slate-500">{tm.orders} orders · {tm.quantity} units</p>
                             </div>
                           </div>
-                          <span className="font-bold text-slate-900 tabular-nums">₹{tm.revenue.toLocaleString('en-IN')}</span>
+                          <span className="font-bold text-slate-900 tabular-nums">{tm.orders} ord</span>
                         </div>
                       ))}
                     </div>
                   )}
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* ================= TAB 7: ADMINISTRATOR PROFILE & SECURITY ================= */}
+          {tab === 'profile' && (
+            <div className="max-w-2xl space-y-6">
+              <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#0D9488] text-lg font-bold text-white">
+                      {user.name.slice(0, 1).toUpperCase()}
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h2 className="font-display text-lg font-bold text-[#0F172A]">{user.name}</h2>
+                        <span className="rounded-md bg-teal-50 border border-teal-200 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#0D9488]">
+                          Administrator
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {user.email}{user.age != null ? ` · Age ${user.age}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={sendingResetLink}
+                    onClick={() => void handleSendAdminProfileResetLink()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-55 cursor-pointer"
+                  >
+                    <Mail className="h-3.5 w-3.5 text-[#0D9488]" />
+                    <span>{sendingResetLink ? 'Sending…' : 'Forgot Password? Send Reset Link'}</span>
+                  </button>
+                </div>
+                {resetLinkStatus && (
+                  <div role="status" className="rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2.5 text-xs text-teal-900">
+                    {resetLinkStatus}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setProfileError(null);
+                    setProfileSavedMsg(null);
+                    const trimmedName = profileName.trim();
+                    if (trimmedName.length < 2 || trimmedName.length > 80) {
+                      setProfileError('Full name must be between 2 and 80 characters.');
+                      return;
+                    }
+                    let parsedAge: number | null = null;
+                    if (profileAge.trim() !== '') {
+                      const n = Number(profileAge.trim());
+                      if (!Number.isInteger(n) || n < 18 || n > 120) {
+                        setProfileError('Age must be a whole number between 18 and 120.');
+                        return;
+                      }
+                      parsedAge = n;
+                    }
+                    setProfileSaving(true);
+                    try {
+                      const res = await apiFetch<{ user: AppUser }>('/api/admin/profile', {
+                        method: 'PATCH',
+                        body: JSON.stringify({ name: trimmedName, age: parsedAge }),
+                      });
+                      if (res.user) {
+                        onUserUpdated?.(res.user);
+                      }
+                      setProfileSavedMsg('Profile saved.');
+                      showToast('Administrator profile updated.');
+                    } catch (err) {
+                      setProfileError(err instanceof Error ? err.message : 'Unable to save profile.');
+                    } finally {
+                      setProfileSaving(false);
+                    }
+                  }}
+                  className="pt-3 border-t border-slate-100 space-y-3"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+                    <label className="space-y-1">
+                      <span className="font-semibold text-slate-700">Full Name</span>
+                      <input
+                        type="text"
+                        required
+                        value={profileName}
+                        onChange={(e) => {
+                          setProfileName(e.target.value);
+                          setProfileError(null);
+                          setProfileSavedMsg(null);
+                        }}
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-semibold text-slate-700">Age</span>
+                      <input
+                        type="number"
+                        min={18}
+                        max={120}
+                        step={1}
+                        inputMode="numeric"
+                        value={profileAge}
+                        onChange={(e) => {
+                          setProfileAge(e.target.value);
+                          setProfileError(null);
+                          setProfileSavedMsg(null);
+                        }}
+                        placeholder="e.g., 32"
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                  {profileError && (
+                    <p role="alert" className="text-xs font-medium text-red-600">
+                      {profileError}
+                    </p>
+                  )}
+                  {profileSavedMsg && (
+                    <p role="status" className="text-xs font-medium text-emerald-700">
+                      {profileSavedMsg}
+                    </p>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={profileSaving}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0D9488] px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-teal-700 disabled:opacity-55 cursor-pointer"
+                  >
+                    <span>{profileSaving ? 'Saving…' : 'Save Profile'}</span>
+                  </button>
+                </form>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
+                <div className="flex items-start gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0D9488]/10 text-[#0D9488]">
+                    <Lock className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-base font-bold text-[#0F172A]">{t.adminSecurityTitle}</h2>
+                    <p className="mt-0.5 text-xs text-slate-500">Update your administrator password after verifying your current password.</p>
+                  </div>
+                </div>
+
+                {pwError && (
+                  <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700" role="alert">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{pwError}</span>
+                  </div>
+                )}
+
+                {pwSuccess && (
+                  <div className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
+                    <div className="flex items-start gap-2">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="font-semibold">{pwSuccess.message}</p>
+                        <p className="text-emerald-800">{t.adminRequiresReloginNotice}</p>
+                      </div>
+                    </div>
+                    {pwSuccess.envOverrideActive && (
+                      <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                        {t.adminEnvOverrideNote}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onSignOut}
+                      className="inline-flex items-center gap-2 rounded-xl bg-[#0F172A] px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      <span>{t.adminReloginNowBtn}</span>
+                    </button>
+                  </div>
+                )}
+
+                {!pwSuccess && (
+                  <form onSubmit={handleAdminChangePassword} className="space-y-4">
+                    <div>
+                      <label htmlFor="admin-current-pw" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        {t.currentPasswordLabel}
+                      </label>
+                      <div className="relative">
+                        <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                        <input
+                          id="admin-current-pw"
+                          type={showCurrentPw ? 'text' : 'password'}
+                          required
+                          autoComplete="current-password"
+                          value={currentPassword}
+                          onChange={(e) => {
+                            setCurrentPassword(e.target.value);
+                            setPwError(null);
+                          }}
+                          className="w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-11 py-2.5 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowCurrentPw((p) => !p)}
+                          aria-label={showCurrentPw ? t.hidePasswordLabel : t.showPasswordLabel}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          {showCurrentPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="admin-new-pw" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        {t.newPasswordLabel}
+                      </label>
+                      <div className="relative">
+                        <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                        <input
+                          id="admin-new-pw"
+                          type={showNewPw ? 'text' : 'password'}
+                          required
+                          autoComplete="new-password"
+                          value={newPassword}
+                          onChange={(e) => {
+                            setNewPassword(e.target.value);
+                            setPwError(null);
+                          }}
+                          onBlur={() => {
+                            if (newPassword) setPwTouched(true);
+                          }}
+                          className="w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-11 py-2.5 text-sm text-slate-900 focus:border-[#0D9488] focus:bg-white focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNewPw((p) => !p)}
+                          aria-label={showNewPw ? t.hidePasswordLabel : t.showPasswordLabel}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          {showNewPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                      {pwTouched && newPassword && !validatePasswordPolicy(newPassword).valid && (
+                        <p className="mt-1.5 text-[11px] font-medium text-red-600" role="alert">
+                          {formatPasswordViolationsError(newPassword)}
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label htmlFor="admin-confirm-pw" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        {t.confirmNewPasswordLabel}
+                      </label>
+                      <div className="relative">
+                        <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                        <input
+                          id="admin-confirm-pw"
+                          type={showConfirmPw ? 'text' : 'password'}
+                          required
+                          autoComplete="new-password"
+                          value={confirmNewPassword}
+                          onChange={(e) => {
+                            setConfirmNewPassword(e.target.value);
+                            setPwError(null);
+                          }}
+                          className={`w-full rounded-xl border bg-slate-50 pl-10 pr-11 py-2.5 text-sm text-slate-900 focus:bg-white focus:outline-none ${
+                            confirmNewPassword && confirmNewPassword !== newPassword
+                              ? 'border-red-400 focus:border-red-500'
+                              : 'border-slate-200 focus:border-[#0D9488]'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowConfirmPw((p) => !p)}
+                          aria-label={showConfirmPw ? t.hidePasswordLabel : t.showPasswordLabel}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          {showConfirmPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                      {confirmNewPassword && confirmNewPassword !== newPassword && (
+                        <p className="mt-1 text-[11px] font-medium text-red-600">{t.adminPasswordMismatch}</p>
+                      )}
+                    </div>
+
+                    <div className="pt-1">
+                      <button
+                        type="submit"
+                        disabled={pwSubmitting}
+                        className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0D9488] px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-teal-700 disabled:opacity-55 cursor-pointer"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>{pwSubmitting ? t.updatingPasswordBtn : t.updatePasswordBtn}</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             </div>
           )}
@@ -1377,14 +1891,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Manufacturer (optional)</span>
-                <input
-                  value={medForm.manufacturer}
-                  onChange={(e) => setMedForm({ ...medForm, manufacturer: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
-              </label>
-              <label className="space-y-1">
                 <span className="font-semibold text-slate-700">Dosage Form (optional)</span>
                 <select
                   value={medForm.dosageForm}
@@ -1405,17 +1911,6 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 />
               </label>
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">Price ₹ (optional)</span>
-                <input
-                  type="number"
-                  min={0}
-                  placeholder="Optional"
-                  value={medForm.price}
-                  onChange={(e) => setMedForm({ ...medForm, price: e.target.value })}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
-              </label>
             </div>
             <label className="block space-y-1 text-xs">
               <span className="font-semibold text-slate-700">Description / Used For (optional)</span>
@@ -1427,15 +1922,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
             </label>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={medForm.isRxRequired}
-                  onChange={(e) => setMedForm({ ...medForm, isRxRequired: e.target.checked })}
-                />
-                <span>Prescription Required (Rx)</span>
-              </label>
+            <div className="flex flex-wrap items-center justify-end gap-3">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1629,19 +2116,18 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                 <p className="text-xl font-bold">{overview?.kpis.totalOrders ?? 0}</p>
               </div>
               <div className="rounded-xl border border-slate-200 p-3">
-                <p className="text-slate-500">Total Sales</p>
-                <p className="text-xl font-bold">₹{(overview?.kpis.totalSales ?? 0).toLocaleString('en-IN')}</p>
+                <p className="text-slate-500">Registered Customers</p>
+                <p className="text-xl font-bold">{overview?.kpis.registeredCustomers ?? 0}</p>
               </div>
             </div>
             <div className="space-y-2 text-xs">
-              <h3 className="font-bold text-slate-900">Top Medicines by Revenue</h3>
+              <h3 className="font-bold text-slate-900">Top Ordered Medicines</h3>
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-300">
                     <th className="py-1.5">Medicine</th>
                     <th className="py-1.5">Orders</th>
-                    <th className="py-1.5">Qty</th>
-                    <th className="py-1.5 text-right">Revenue</th>
+                    <th className="py-1.5 text-right">Qty</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1649,8 +2135,7 @@ export function AdminDashboard({ user, onSignOut }: AdminDashboardProps) {
                     <tr key={t.medicineName} className="border-b border-slate-100">
                       <td className="py-1.5">{t.medicineName}</td>
                       <td className="py-1.5">{t.orders}</td>
-                      <td className="py-1.5">{t.quantity}</td>
-                      <td className="py-1.5 text-right">₹{t.revenue.toLocaleString('en-IN')}</td>
+                      <td className="py-1.5 text-right">{t.quantity}</td>
                     </tr>
                   ))}
                 </tbody>

@@ -10,6 +10,7 @@ import { db, withDbRetry } from './src/db/index.ts';
 import {
   adminAuditLogs,
   doseLogs,
+  healthRecords,
   medicines,
   orderRedirectLogs,
   orders,
@@ -74,6 +75,7 @@ import {
 import {
   getRevocationSettingKey,
   isTokenRevokedForUser,
+  requireAdmin,
   requireAuth,
   requireRegistered,
   requireRole,
@@ -137,6 +139,64 @@ function removePrescriptionFromDisk(rxId: number): void {
   } catch {
     // Non-fatal cleanup
   }
+}
+
+const HEALTH_RECORDS_UPLOAD_DIR = path.resolve(process.cwd(), 'uploads', 'health-records');
+try {
+  fs.mkdirSync(HEALTH_RECORDS_UPLOAD_DIR, { recursive: true });
+} catch {
+  // Ignore if filesystem is read-only; PostgreSQL fileDataUrl remains fallback
+}
+
+const ALLOWED_HEALTH_RECORD_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+const MAX_HEALTH_RECORD_BYTES = 4 * 1024 * 1024; // 4 MB
+
+function saveHealthRecordToDisk(recordId: number, mimeType: string, dataUrl: string): string | null {
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx === -1) return null;
+    const buffer = Buffer.from(dataUrl.slice(commaIdx + 1), 'base64');
+    if (buffer.length === 0) return null;
+    const ext = MIME_TO_EXT[mimeType] || 'bin';
+    const filePath = path.resolve(HEALTH_RECORDS_UPLOAD_DIR, `hr-${recordId}.${ext}`);
+    if (!filePath.startsWith(HEALTH_RECORDS_UPLOAD_DIR + path.sep)) return null;
+    fs.writeFileSync(filePath, buffer);
+    return `/api/health-records/${recordId}/file`;
+  } catch {
+    return null;
+  }
+}
+
+function removeHealthRecordFromDisk(recordId: number): void {
+  try {
+    for (const ext of ['jpg', 'png', 'webp', 'pdf', 'bin']) {
+      const candidate = path.resolve(HEALTH_RECORDS_UPLOAD_DIR, `hr-${recordId}.${ext}`);
+      if (!candidate.startsWith(HEALTH_RECORDS_UPLOAD_DIR + path.sep)) continue;
+      if (fs.existsSync(candidate)) fs.unlinkSync(candidate);
+    }
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+function normalizeAdminPortalPath(raw: string | undefined): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '/mb-portal-access';
+  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const cleaned = withSlash.length > 1 ? withSlash.replace(/\/+$/, '') : withSlash;
+  return cleaned.toLowerCase();
+}
+
+const ADMIN_PORTAL_PATH = normalizeAdminPortalPath(process.env['VITE_ADMIN_PORTAL_PATH']);
+
+function renderNotFoundHtml(): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex, nofollow"><title>404 Not Found — MediBridge</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;color:#0F172A;padding:24px}.card{max-width:420px;width:100%;background:#fff;border:1px solid #E2E8F0;border-radius:16px;padding:32px;text-align:center;box-shadow:0 4px 20px rgba(15,23,42,.06)}h1{margin:0 0 8px;font-size:48px;color:#0F2F2A}h2{margin:0 0 12px;font-size:18px}p{margin:0 0 24px;font-size:14px;color:#64748B;line-height:1.5}a{display:inline-block;background:#0D9488;color:#fff;text-decoration:none;font-weight:600;font-size:14px;padding:10px 20px;border-radius:10px}</style></head><body><div class="card"><h1>404</h1><h2>Page Not Found</h2><p>The page you requested does not exist or has been moved.</p><a href="/">Return Home</a></div></body></html>`;
 }
 
 // Lightweight SSE broadcast hub for live Admin <-> Patient propagation
@@ -358,6 +418,7 @@ async function fetchFullUser(userId: number) {
         username: users.username,
         phone: users.phone,
         name: users.name,
+        age: users.age,
         role: users.role,
         status: users.status,
         emailVerified: users.emailVerified,
@@ -729,7 +790,7 @@ function sanitizeMedicineImageInput(raw: unknown, dosageForm: string): string {
       return resolveMedicineImage(trimmed, dosageForm);
     }
   }
-  return getLocalMedicineImageForForm(dosageForm);
+  return '';
 }
 
 async function isUsernameTaken(usernameLower: string, excludeUserId?: number): Promise<boolean> {
@@ -1009,6 +1070,20 @@ async function startServer() {
   app.use(securityHeadersMiddleware(isProduction));
   app.use(sameOriginCsrfGuard);
   app.use(express.json({ limit: '8mb' }));
+
+  // Return genuine HTTP 404 for legacy /admin paths (no redirect to hidden admin portal)
+  app.use((req, res, next) => {
+    const reqPath = (req.path || '/').replace(/\/+$/, '').toLowerCase() || '/';
+    if (ADMIN_PORTAL_PATH !== '/admin' && (reqPath === '/admin' || reqPath.startsWith('/admin/'))) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      res.status(404).type('html').send(renderNotFoundHtml());
+      return;
+    }
+    if (reqPath === ADMIN_PORTAL_PATH || reqPath.startsWith(`${ADMIN_PORTAL_PATH}/`)) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    }
+    next();
+  });
 
   // Public health check (no DB probe on boot)
   app.get('/api/health', (_req, res) => {
@@ -1449,12 +1524,21 @@ async function startServer() {
         }
       }
 
-      const sessionRole = userRow.role === 'ADMIN' ? ('ADMIN' as const) : ('PATIENT' as const);
+      // Strict portal isolation: Admin accounts cannot sign in via the Patient portal
+      if (userRow.role === 'ADMIN') {
+        recordAuthFailure(ipAcctKey, { freeAttempts: 5, baseLockMs: 30_000, maxLockMs: 15 * 60 * 1000 });
+        logAuthEvent('auth.login_blocked_admin_on_patient_portal', { userId: userRow.id, ip });
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
+
+      const sessionRole = 'PATIENT' as const;
       const token = signSessionToken({
         userId: userRow.id,
         uid: userRow.uid,
         email: userRow.email,
         role: sessionRole,
+        portal: 'patient',
       });
       const refresh = signRefreshToken(
         {
@@ -1462,6 +1546,7 @@ async function startServer() {
           uid: userRow.uid,
           email: userRow.email,
           role: sessionRole,
+          portal: 'patient',
         },
         rememberMe ? 24 * 7 : 24,
       );
@@ -1469,6 +1554,7 @@ async function startServer() {
       logAuthEvent('auth.login_success', {
         userId: userRow.id,
         role: sessionRole,
+        portal: 'patient',
         identifierKind: idCheck.kind,
         ip,
       });
@@ -1534,17 +1620,27 @@ async function startServer() {
       }
 
       const role = dbUser.role === 'ADMIN' ? ('ADMIN' as const) : ('PATIENT' as const);
+      const portal: 'patient' | 'admin' =
+        payload.portal === 'admin' || (payload.portal === undefined && role === 'ADMIN')
+          ? 'admin'
+          : 'patient';
+      if ((portal === 'patient' && role === 'ADMIN') || (portal === 'admin' && role !== 'ADMIN')) {
+        res.status(403).json({ error: 'Please use the correct portal for this account.', code: 'PORTAL_MISMATCH' });
+        return;
+      }
       const nextAccess = signSessionToken({
         userId: dbUser.id,
         uid: dbUser.uid,
         email: dbUser.email,
         role,
+        portal,
       });
       const nextRefresh = signRefreshToken({
         userId: dbUser.id,
         uid: dbUser.uid,
         email: dbUser.email,
         role,
+        portal,
       });
 
       res.json({ token: nextAccess, refreshToken: nextRefresh.token });
@@ -1976,11 +2072,17 @@ async function startServer() {
         return;
       }
 
+      if (existingUser.role === 'ADMIN') {
+        res.status(403).json({ error: 'Please use the correct portal for this account.', code: 'PORTAL_MISMATCH' });
+        return;
+      }
+
       const token = signSessionToken({
         userId: existingUser.id,
         uid: existingUser.uid,
         email: existingUser.email,
         role: 'PATIENT',
+        portal: 'patient',
       });
 
       const fullUser = await fetchFullUser(existingUser.id);
@@ -2133,7 +2235,18 @@ async function startServer() {
         return;
       }
 
+      const requestedPortal = String(req.headers['x-auth-portal'] || req.query['portal'] || '').toLowerCase();
       const fullUser = await fetchFullUser(req.auth.userId);
+      if (fullUser) {
+        if (requestedPortal === 'patient' && fullUser.role === 'ADMIN') {
+          res.status(403).json({ error: 'Please use the correct portal for this account.', code: 'PORTAL_MISMATCH' });
+          return;
+        }
+        if (requestedPortal === 'admin' && fullUser.role !== 'ADMIN') {
+          res.status(403).json({ error: 'Please use the correct portal for this account.', code: 'PORTAL_MISMATCH' });
+          return;
+        }
+      }
       res.json({ needsOnboarding: false, user: fullUser });
     } catch (error) {
       console.error('Failed to load profile:', error);
@@ -2786,6 +2899,53 @@ async function startServer() {
     }
   });
 
+  // Verify current password before modifying sensitive privacy settings
+  app.post('/api/auth/verify-password', requireAuth, requireRegistered, async (req: AuthRequest, res) => {
+    const ip = getClientIp(req);
+    const userId = req.auth!.userId!;
+    const failKey = `verify_pw:${userId}:${ip}`;
+    const limit = checkRateLimit(failKey, { windowMs: 10 * 60 * 1000, maxRequests: 15 });
+    if (!limit.allowed) {
+      applyRateLimitHeaders(res, limit.retryAfterSeconds);
+      res.status(429).json({
+        error: `Too many verification attempts. Please wait ${limit.retryAfterSeconds}s.`,
+        code: 'RATE_LIMITED',
+      });
+      return;
+    }
+
+    try {
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      if (!currentPassword) {
+        res.status(400).json({ error: 'Please enter your current password.', field: 'currentPassword' });
+        return;
+      }
+
+      const [userRow] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+      if (!userRow) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (!userRow.passwordHash) {
+        res.status(400).json({
+          error: 'No password is set on this account yet. Set a password first or re-authenticate with Google.',
+          code: 'NO_LOCAL_PASSWORD',
+        });
+        return;
+      }
+      if (!verifySecret(currentPassword, userRow.passwordHash)) {
+        recordAuthFailure(failKey, { freeAttempts: 5, baseLockMs: 60_000, maxLockMs: 15 * 60 * 1000 });
+        res.status(401).json({ error: 'Current password is incorrect.', field: 'currentPassword' });
+        return;
+      }
+      clearAuthFailures(failKey);
+      res.json({ verified: true });
+    } catch (error) {
+      console.error('Password verification failed:', error instanceof Error ? error.message : error);
+      res.status(500).json({ error: 'Unable to verify password right now.' });
+    }
+  });
+
   // ==================== PATIENT: REMINDERS & DOSE TIMELINE ====================
 
   app.get('/api/reminders', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
@@ -2800,9 +2960,20 @@ async function startServer() {
         .orderBy(desc(reminders.createdAt));
 
       const logRows = await db
-        .select()
+        .select({
+          id: doseLogs.id,
+          reminderId: doseLogs.reminderId,
+          medicineName: reminders.medicineName,
+          scheduledDate: doseLogs.scheduledDate,
+          scheduledTime: doseLogs.scheduledTime,
+          status: doseLogs.status,
+          snoozedUntil: doseLogs.snoozedUntil,
+          loggedAt: doseLogs.loggedAt,
+        })
         .from(doseLogs)
-        .where(and(eq(doseLogs.patientId, patientId), eq(doseLogs.scheduledDate, dateParam)));
+        .innerJoin(reminders, eq(doseLogs.reminderId, reminders.id))
+        .where(and(eq(doseLogs.patientId, patientId), eq(doseLogs.scheduledDate, dateParam)))
+        .orderBy(desc(doseLogs.loggedAt));
 
       const recentStockLogs = await db
         .select({
@@ -3251,13 +3422,216 @@ async function startServer() {
       }
 
       res.json({
-        doseLog: logRow,
+        doseLog: { ...logRow, medicineName: reminder.medicineName },
         reminder: updatedReminder,
         lowStockAlert: updatedReminder.currentStock <= updatedReminder.lowStockThreshold,
       });
     } catch (error) {
       console.error('Failed to log dose:', error);
       res.status(500).json({ error: 'Unable to update dose status.' });
+    }
+  });
+
+  // Persistent adherence history with medicine names and computed summary metrics
+  app.get('/api/adherence/history', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
+    try {
+      const patientId = req.auth!.userId!;
+      const rows = await withDbRetry(() =>
+        db
+          .select({
+            id: doseLogs.id,
+            reminderId: doseLogs.reminderId,
+            medicineName: reminders.medicineName,
+            scheduledDate: doseLogs.scheduledDate,
+            scheduledTime: doseLogs.scheduledTime,
+            status: doseLogs.status,
+            snoozedUntil: doseLogs.snoozedUntil,
+            loggedAt: doseLogs.loggedAt,
+          })
+          .from(doseLogs)
+          .innerJoin(reminders, eq(doseLogs.reminderId, reminders.id))
+          .where(eq(doseLogs.patientId, patientId))
+          .orderBy(desc(doseLogs.loggedAt))
+          .limit(200),
+      );
+
+      let taken = 0;
+      let skipped = 0;
+      let snoozed = 0;
+      for (const r of rows) {
+        if (r.status === 'TAKEN') taken += 1;
+        else if (r.status === 'SKIPPED') skipped += 1;
+        else if (r.status === 'SNOOZED') snoozed += 1;
+      }
+      const total = taken + skipped + snoozed;
+      const adherenceRate = total > 0 ? Math.round((taken / total) * 100) : 0;
+
+      res.json({
+        logs: rows,
+        summary: { total, taken, skipped, snoozed, adherenceRate },
+      });
+    } catch (error) {
+      console.error('Failed to fetch adherence history:', error);
+      res.status(500).json({ error: 'Unable to load adherence history.' });
+    }
+  });
+
+  // ==================== HEALTH RECORDS (CAMERA + FILE UPLOADS) ====================
+
+  app.get('/api/health-records', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
+    try {
+      const userId = req.auth!.userId!;
+      const rows = await withDbRetry(() =>
+        db
+          .select()
+          .from(healthRecords)
+          .where(eq(healthRecords.userId, userId))
+          .orderBy(desc(healthRecords.createdAt)),
+      );
+      res.json({ records: rows });
+    } catch (error) {
+      console.error('Failed to fetch health records:', error);
+      res.status(500).json({ error: 'Unable to load health records.' });
+    }
+  });
+
+  app.get('/api/health-records/:id/file', requireAuth, requireRegistered, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params['id']);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid record ID.' });
+        return;
+      }
+      const [record] = await withDbRetry(() =>
+        db.select().from(healthRecords).where(eq(healthRecords.id, id)).limit(1),
+      );
+      if (!record) {
+        res.status(404).json({ error: 'Health record not found.' });
+        return;
+      }
+      if (req.auth!.role !== 'ADMIN' && record.userId !== req.auth!.userId) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+      const ext = MIME_TO_EXT[record.fileMimeType] || 'bin';
+      const diskPath = path.resolve(HEALTH_RECORDS_UPLOAD_DIR, `hr-${record.id}.${ext}`);
+      res.setHeader('Content-Type', record.fileMimeType);
+      res.setHeader('Content-Disposition', `inline; filename="${record.fileName.replace(/["\r\n]/g, '')}"`);
+      if (diskPath.startsWith(HEALTH_RECORDS_UPLOAD_DIR + path.sep) && fs.existsSync(diskPath)) {
+        res.sendFile(diskPath);
+        return;
+      }
+      const commaIdx = record.fileDataUrl.indexOf(',');
+      if (commaIdx !== -1) {
+        res.send(Buffer.from(record.fileDataUrl.slice(commaIdx + 1), 'base64'));
+        return;
+      }
+      res.status(404).json({ error: 'Record file missing.' });
+    } catch (error) {
+      console.error('Failed to serve health record file:', error);
+      res.status(500).json({ error: 'Unable to load health record file.' });
+    }
+  });
+
+  app.post('/api/health-records', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
+    try {
+      const userId = req.auth!.userId!;
+      const body = req.body ?? {};
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+      const category = typeof body.category === 'string' && body.category.trim()
+        ? body.category.trim().slice(0, 60)
+        : 'Report';
+      const recordDate = isValidDateISO(body.recordDate) ? body.recordDate : formatLocalDateISO();
+      const doctorOrLab = typeof body.doctorOrLab === 'string' && body.doctorOrLab.trim()
+        ? body.doctorOrLab.trim().slice(0, 120)
+        : null;
+      const notes = typeof body.notes === 'string' && body.notes.trim()
+        ? body.notes.trim().slice(0, 1000)
+        : null;
+      const source = body.source === 'camera' ? 'camera' : 'upload';
+      const fileName = typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 140) : '';
+      const fileMimeType = typeof body.fileMimeType === 'string' ? body.fileMimeType.trim().toLowerCase() : '';
+      const fileDataUrl = typeof body.fileDataUrl === 'string' ? body.fileDataUrl : '';
+
+      if (!title) {
+        res.status(400).json({ error: 'Record title is required.', field: 'title' });
+        return;
+      }
+      if (!fileName || !ALLOWED_HEALTH_RECORD_MIMES.has(fileMimeType)) {
+        res.status(400).json({ error: 'Only PDF, JPG, PNG, or WEBP files are allowed.' });
+        return;
+      }
+      const dataPrefix = `data:${fileMimeType};base64,`;
+      if (!fileDataUrl.startsWith(dataPrefix)) {
+        res.status(400).json({ error: 'Invalid file payload.' });
+        return;
+      }
+      const base64Body = fileDataUrl.slice(dataPrefix.length).replace(/\s+/g, '');
+      const decodedSize = Buffer.byteLength(base64Body, 'base64');
+      const fileSize = decodedSize;
+      if (fileSize <= 0 || fileSize > MAX_HEALTH_RECORD_BYTES) {
+        res.status(400).json({ error: 'File must be under 4 MB.' });
+        return;
+      }
+
+      const [inserted] = await db
+        .insert(healthRecords)
+        .values({
+          userId,
+          title,
+          category,
+          recordDate,
+          doctorOrLab,
+          notes,
+          fileName,
+          fileMimeType,
+          fileSize,
+          fileDataUrl,
+          source,
+        })
+        .returning();
+
+      const savedRef = saveHealthRecordToDisk(inserted.id, fileMimeType, fileDataUrl);
+      let finalRecord = inserted;
+      if (savedRef) {
+        const [withRef] = await db
+          .update(healthRecords)
+          .set({ storageRef: savedRef })
+          .where(eq(healthRecords.id, inserted.id))
+          .returning();
+        if (withRef) finalRecord = withRef;
+      }
+
+      res.status(201).json({ record: finalRecord });
+    } catch (error) {
+      console.error('Failed to save health record:', error);
+      res.status(500).json({ error: 'Unable to save health record.' });
+    }
+  });
+
+  app.delete('/api/health-records/:id', requireAuth, requireRegistered, requireRole('PATIENT'), async (req: AuthRequest, res) => {
+    try {
+      const userId = req.auth!.userId!;
+      const id = Number(req.params['id']);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid record ID.' });
+        return;
+      }
+      const [existing] = await db
+        .select({ id: healthRecords.id })
+        .from(healthRecords)
+        .where(and(eq(healthRecords.id, id), eq(healthRecords.userId, userId)))
+        .limit(1);
+      if (!existing) {
+        res.status(404).json({ error: 'Health record not found.' });
+        return;
+      }
+      await db.delete(healthRecords).where(and(eq(healthRecords.id, id), eq(healthRecords.userId, userId)));
+      removeHealthRecordFromDisk(id);
+      res.json({ deleted: true, id });
+    } catch (error) {
+      console.error('Failed to delete health record:', error);
+      res.status(500).json({ error: 'Unable to delete health record.' });
     }
   });
 
@@ -3348,20 +3722,32 @@ async function startServer() {
       const fileDataUrl = typeof body.fileDataUrl === 'string' ? body.fileDataUrl : '';
       const fileSize = Number(body.fileSize) || 0;
       const medicineId = body.medicineId ? Number(body.medicineId) : null;
+      const customTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
       const medicineNameSnapshot =
-        typeof body.medicineNameSnapshot === 'string' ? body.medicineNameSnapshot.trim().slice(0, 120) : null;
+        typeof body.medicineNameSnapshot === 'string' && body.medicineNameSnapshot.trim()
+          ? body.medicineNameSnapshot.trim().slice(0, 120)
+          : customTitle || null;
+      const doctorNameInput = typeof body.doctorName === 'string' ? body.doctorName.trim().slice(0, 120) : '';
+      const rxDateInput = isValidDateISO(body.prescriptionDate) ? body.prescriptionDate : '';
+      const notesInput = typeof body.notes === 'string' ? body.notes.trim().slice(0, 600) : '';
       const doctorId = body.doctorId ? Number(body.doctorId) : null;
 
-      if (!fileName || !ALLOWED_RX_MIMES.has(fileMimeType)) {
-        res.status(400).json({ error: 'Only PDF, JPG, or PNG prescription files are allowed.' });
-        return;
-      }
-      if (fileSize <= 0 || fileSize > MAX_RX_FILE_BYTES) {
-        res.status(400).json({ error: 'Prescription file must be under 2 MB.' });
-        return;
-      }
-      if (!fileDataUrl.startsWith(`data:${fileMimeType};base64,`)) {
-        res.status(400).json({ error: 'Invalid prescription file payload.' });
+      const hasFile = Boolean(fileDataUrl && fileName);
+      if (hasFile) {
+        if (!ALLOWED_RX_MIMES.has(fileMimeType)) {
+          res.status(400).json({ error: 'Only PDF, JPG, or PNG prescription files are allowed.' });
+          return;
+        }
+        if (fileSize <= 0 || fileSize > MAX_RX_FILE_BYTES) {
+          res.status(400).json({ error: 'Prescription file must be under 2 MB.' });
+          return;
+        }
+        if (!fileDataUrl.startsWith(`data:${fileMimeType};base64,`)) {
+          res.status(400).json({ error: 'Invalid prescription file payload.' });
+          return;
+        }
+      } else if (!medicineNameSnapshot) {
+        res.status(400).json({ error: 'Provide a prescription title/medicine name or upload a prescription file.' });
         return;
       }
 
@@ -3375,9 +3761,33 @@ async function startServer() {
 
       const resolvedDoctorId = doctorId ?? profile?.assignedDoctorId ?? null;
 
-      // Run OCR/document authenticity check (stored as metadata; never discards the uploaded photo)
-      const verification = await verifyPrescriptionDocument(fileMimeType, fileDataUrl, medicineNameSnapshot);
-      const ocrText = [verification.issuedSummary, verification.doctorNotes].filter(Boolean).join(' — ').slice(0, 1000) || null;
+      // Run OCR/document authenticity check when a file is attached; manual entries stay PENDING for verification
+      const verification = hasFile
+        ? await verifyPrescriptionDocument(fileMimeType, fileDataUrl, medicineNameSnapshot)
+        : {
+            status: 'PENDING' as const,
+            issuedSummary: [
+              customTitle || medicineNameSnapshot,
+              doctorNameInput ? `Doctor: ${doctorNameInput}` : null,
+              rxDateInput ? `Date: ${rxDateInput}` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ') || 'Manual prescription entry',
+            doctorNotes: notesInput || 'Upload a signed prescription image to complete verification and unlock pharmacy orders.',
+            reviewedAt: null,
+          };
+
+      const combinedNotes = [
+        doctorNameInput ? `Doctor: ${doctorNameInput}` : null,
+        rxDateInput ? `Rx Date: ${rxDateInput}` : null,
+        notesInput || null,
+        verification.doctorNotes || null,
+      ]
+        .filter(Boolean)
+        .join(' | ')
+        .slice(0, 1000) || null;
+
+      const ocrText = [verification.issuedSummary, combinedNotes].filter(Boolean).join(' — ').slice(0, 1000) || null;
 
       const [inserted] = await db
         .insert(prescriptions)
@@ -3386,14 +3796,14 @@ async function startServer() {
           doctorId: resolvedDoctorId,
           medicineId,
           medicineNameSnapshot,
-          fileName,
-          fileMimeType,
-          fileSize,
-          fileDataUrl,
+          fileName: hasFile ? fileName : `${(medicineNameSnapshot || 'prescription').replace(/[^a-zA-Z0-9._-]/g, '_')}.txt`,
+          fileMimeType: hasFile ? fileMimeType : 'text/plain',
+          fileSize: hasFile ? fileSize : Math.max(1, (combinedNotes || '').length),
+          fileDataUrl: hasFile ? fileDataUrl : `data:text/plain;base64,${Buffer.from(combinedNotes || medicineNameSnapshot || 'Prescription').toString('base64')}`,
           ocrText,
           status: verification.status,
           issuedSummary: verification.issuedSummary,
-          doctorNotes: verification.doctorNotes,
+          doctorNotes: combinedNotes,
           reviewedAt: verification.reviewedAt,
         })
         .returning();
@@ -4009,10 +4419,13 @@ async function startServer() {
       await ensureSeeded();
       const adminCount = await countAdminUsers();
       const envConfigured = isAdminEnvConfigured();
+      const setupTokenConfigured = Boolean(process.env['ADMIN_SETUP_TOKEN']?.trim());
       res.json({
         envConfigured,
         hasAdminAccount: adminCount > 0,
         needsSetup: !envConfigured && adminCount === 0,
+        canInviteSetup: setupTokenConfigured || (!envConfigured && adminCount === 0),
+        setupTokenRequired: setupTokenConfigured && (envConfigured || adminCount > 0),
       });
     } catch (error) {
       console.error('Admin status check failed:', error);
@@ -4020,18 +4433,26 @@ async function startServer() {
     }
   });
 
-  // One-time atomic first-run Admin Setup (only when ADMIN_PASSWORD env var is unset and no ADMIN exists)
+  // One-time atomic first-run or invite-token Admin onboarding setup
   app.post('/api/admin/setup', async (req, res) => {
     try {
       await ensureSeeded();
-      if (isAdminEnvConfigured()) {
-        res.status(403).json({ error: 'Admin password is managed by server environment configuration.' });
-        return;
-      }
+      const configuredSetupToken = process.env['ADMIN_SETUP_TOKEN']?.trim();
+      const providedSetupToken = typeof req.body?.setupToken === 'string' ? req.body.setupToken.trim() : '';
+      const validInviteToken = Boolean(
+        configuredSetupToken && providedSetupToken && timingSafeCompareText(providedSetupToken, configuredSetupToken),
+      );
       const existingAdmins = await countAdminUsers();
-      if (existingAdmins > 0) {
-        res.status(409).json({ error: 'An administrator account already exists. Please use Admin Sign In.' });
-        return;
+
+      if (!validInviteToken) {
+        if (isAdminEnvConfigured()) {
+          res.status(403).json({ error: 'Valid setup token required to register a new administrator account.' });
+          return;
+        }
+        if (existingAdmins > 0) {
+          res.status(409).json({ error: 'An administrator account already exists. Please use Admin Sign In.' });
+          return;
+        }
       }
 
       const name = typeof req.body?.name === 'string' && req.body.name.trim().length >= 2 ? req.body.name.trim() : 'MediBridge Admin';
@@ -4064,7 +4485,7 @@ async function startServer() {
           .select({ count: sql<number>`count(*)::int` })
           .from(users)
           .where(eq(users.role, 'ADMIN'));
-        if (Number(adminCountRow?.count ?? 0) > 0) {
+        if (!validInviteToken && Number(adminCountRow?.count ?? 0) > 0) {
           throw new Error('ADMIN_ALREADY_EXISTS');
         }
         const [emailTaken] = await tx
@@ -4116,12 +4537,14 @@ async function startServer() {
         uid: created.uid,
         email: created.email,
         role: 'ADMIN',
+        portal: 'admin',
       });
       const refresh = signRefreshToken({
         userId: created.id,
         uid: created.uid,
         email: created.email,
         role: 'ADMIN',
+        portal: 'admin',
       });
       const fullUser = await fetchFullUser(created.id);
       res.status(201).json({ token, refreshToken: refresh.token, user: fullUser });
@@ -4217,12 +4640,14 @@ async function startServer() {
           uid: adminRow.uid,
           email: adminRow.email,
           role: 'ADMIN',
+          portal: 'admin',
         });
         const refresh = signRefreshToken({
           userId: adminRow.id,
           uid: adminRow.uid,
           email: adminRow.email,
           role: 'ADMIN',
+          portal: 'admin',
         });
         await logAdminAction(
           { uid: adminRow.uid, userId: adminRow.id, email: adminRow.email, role: 'ADMIN', source: 'session' },
@@ -4288,12 +4713,14 @@ async function startServer() {
         uid: candidate.uid,
         email: candidate.email,
         role: 'ADMIN',
+        portal: 'admin',
       });
       const refresh = signRefreshToken({
         userId: candidate.id,
         uid: candidate.uid,
         email: candidate.email,
         role: 'ADMIN',
+        portal: 'admin',
       });
       await logAdminAction(
         { uid: candidate.uid, userId: candidate.id, email: candidate.email, role: 'ADMIN', source: 'session' },
@@ -4313,13 +4740,239 @@ async function startServer() {
     }
   });
 
-  const adminGuard = [requireAuth, requireRegistered, requireRole('ADMIN')];
+  const adminGuard = [requireAdmin];
+
+  // Admin Forgot Password (rate-limited, strict letter-first Zod email validation, anti-enumeration neutral response)
+  app.post('/api/admin/forgot-password', async (req, res) => {
+    const ip = getClientIp(req);
+    const ipLimit = checkRateLimit(`admin_forgot:ip:${ip}`, { windowMs: 15 * 60 * 1000, maxRequests: 10 });
+    if (!ipLimit.allowed) {
+      applyRateLimitHeaders(res, ipLimit.retryAfterSeconds);
+      res.status(429).json({
+        error: `Too many password reset requests. Please wait ${ipLimit.retryAfterSeconds}s and try again.`,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: ipLimit.retryAfterSeconds,
+      });
+      return;
+    }
+
+    try {
+      const parsedForgot = forgotPasswordBodySchema.safeParse({
+        email: typeof req.body?.email === 'string' ? req.body.email : '',
+      });
+      if (!parsedForgot.success) {
+        const parsedErr = extractEmailZodError(parsedForgot.error);
+        res.status(400).json({ error: parsedErr.error, code: parsedErr.code, field: 'email' });
+        return;
+      }
+      const normalizedEmail = parsedForgot.data.email;
+
+      const cooldownKey = `admin_forgot_pw:${normalizedEmail}`;
+      const waitSec = getCooldownRemainingSeconds(cooldownKey);
+      if (waitSec > 0) {
+        applyRateLimitHeaders(res, waitSec);
+        res.status(429).json({
+          error: `Please wait ${waitSec}s before requesting another password reset link.`,
+          code: 'COOLDOWN_ACTIVE',
+          retryAfterSeconds: waitSec,
+        });
+        return;
+      }
+      setCooldown(cooldownKey, 60);
+
+      const neutralMessage = 'If an admin account exists for that email, a password reset link has been sent.';
+
+      const [adminRow] = await withDbRetry(() =>
+        db
+          .select({ id: users.id, name: users.name, email: users.email, role: users.role, status: users.status })
+          .from(users)
+          .where(and(sql`lower(${users.email}) = ${normalizedEmail}`, eq(users.role, 'ADMIN')))
+          .limit(1),
+      );
+
+      if (!adminRow || adminRow.status === 'SUSPENDED') {
+        logAuthEvent('auth.admin_forgot_password_accepted', {
+          ip,
+          email: maskIdentifierForLog(normalizedEmail),
+          matched: false,
+        });
+        res.json({ sent: true, retryAfterSeconds: 60, message: neutralMessage });
+        return;
+      }
+
+      await withDbRetry(() =>
+        db
+          .update(passwordResetTokens)
+          .set({ usedAt: new Date() })
+          .where(and(eq(passwordResetTokens.userId, adminRow.id), isNull(passwordResetTokens.usedAt))),
+      );
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashToken(rawToken);
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+
+      await withDbRetry(() =>
+        db.insert(passwordResetTokens).values({
+          userId: adminRow.id,
+          tokenHash,
+          expiresAt,
+        }),
+      );
+
+      const resetUrl = `${getAppBaseUrl(req)}/reset-password?token=${encodeURIComponent(rawToken)}`;
+      const emailResult = await sendEmailViaResend(
+        adminRow.email,
+        'Reset your MediBridge administrator password',
+        `<p>Hello ${escapeHtml(adminRow.name)},</p><p>A password reset was requested for your MediBridge administrator account. Click the single-use link below to choose a new password (valid for 30 minutes):</p><p><a href="${resetUrl}">Reset Administrator Password</a></p><p>If you did not request this, you can safely ignore this email.</p>`,
+      );
+
+      logAuthEvent('auth.admin_forgot_password_accepted', {
+        ip,
+        userId: adminRow.id,
+        matched: true,
+        emailSent: emailResult.ok,
+        emailReason: emailResult.reason ?? null,
+      });
+
+      res.json({
+        sent: true,
+        retryAfterSeconds: 60,
+        message: neutralMessage,
+      });
+    } catch (error) {
+      logAuthEvent('auth.admin_forgot_password_error', {
+        ip,
+        message: error instanceof Error ? error.message : 'unknown_error',
+      });
+      res.status(500).json({ error: 'Unable to initiate administrator password reset right now.' });
+    }
+  });
+
+  // Admin Change Password (strictly role-gated to ADMIN, verifies current password or env override, blocks reuse, revokes all sessions)
+  app.post('/api/admin/change-password', ...adminGuard, async (req: AuthRequest, res) => {
+    const ip = getClientIp(req);
+    const adminId = req.auth!.userId!;
+    const failKey = `admin_change_pw:${adminId}:${ip}`;
+
+    const limit = checkRateLimit(failKey, { windowMs: 15 * 60 * 1000, maxRequests: 15 });
+    if (!limit.allowed) {
+      applyRateLimitHeaders(res, limit.retryAfterSeconds);
+      res.status(429).json({
+        error: `Too many password change attempts. Please wait ${limit.retryAfterSeconds}s and try again.`,
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: limit.retryAfterSeconds,
+      });
+      return;
+    }
+
+    try {
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      const confirmPassword =
+        typeof req.body?.confirmNewPassword === 'string'
+          ? req.body.confirmNewPassword
+          : typeof req.body?.confirmPassword === 'string'
+            ? req.body.confirmPassword
+            : '';
+
+      if (!currentPassword) {
+        res.status(400).json({ error: 'Please enter your current password.', field: 'currentPassword' });
+        return;
+      }
+      const pwCheck = validatePasswordPolicy(newPassword);
+      if (!pwCheck.valid) {
+        res.status(400).json({ error: pwCheck.error, field: 'newPassword' });
+        return;
+      }
+      if (!confirmPassword || newPassword !== confirmPassword) {
+        res.status(400).json({ error: 'New password and confirm password do not match.', field: 'confirmNewPassword' });
+        return;
+      }
+      if (newPassword === currentPassword) {
+        res.status(400).json({
+          error: 'New password must be different from your current password.',
+          code: 'PASSWORD_SAME_AS_CURRENT',
+          field: 'newPassword',
+        });
+        return;
+      }
+
+      const [adminRow] = await db.select().from(users).where(eq(users.id, adminId)).limit(1);
+      if (!adminRow || adminRow.role !== 'ADMIN') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+
+      const envPassword = process.env['ADMIN_PASSWORD']?.trim();
+      let currentOk = false;
+      if (adminRow.passwordHash) {
+        currentOk = verifySecret(currentPassword, adminRow.passwordHash);
+      } else if (envPassword) {
+        currentOk = timingSafeCompareText(currentPassword, envPassword);
+      } else {
+        res.status(400).json({
+          error: 'No local administrator password is set. Use Forgot Password to configure one.',
+          field: 'currentPassword',
+        });
+        return;
+      }
+
+      if (!currentOk) {
+        recordAuthFailure(failKey, { freeAttempts: 5, baseLockMs: 60_000, maxLockMs: 30 * 60 * 1000 });
+        logAuthEvent('auth.admin_change_password_failed', { userId: adminId, ip, reason: 'invalid_current_password' });
+        res.status(401).json({
+          error: 'Current password is incorrect.',
+          code: 'INVALID_CURRENT_PASSWORD',
+          field: 'currentPassword',
+        });
+        return;
+      }
+
+      const reused = await isPasswordReused(db, adminId, newPassword, adminRow.passwordHash);
+      if (reused) {
+        res.status(400).json({ error: PASSWORD_REUSED_ERROR, code: 'PASSWORD_REUSED', field: 'newPassword' });
+        return;
+      }
+
+      clearAuthFailures(failKey);
+      const nextHash = hashSecret(newPassword);
+      await db.transaction(async (tx) => {
+        await ensureHashInPasswordHistory(tx, adminId, adminRow.passwordHash);
+        await tx.insert(passwordHistory).values({ userId: adminId, passwordHash: nextHash });
+        await tx.update(users).set({ passwordHash: nextHash }).where(eq(users.id, adminId));
+        await revokeUserSessions(tx, adminId);
+      });
+
+      await logAdminAction(
+        req.auth!,
+        'ADMIN_PASSWORD_CHANGED',
+        'auth',
+        adminId,
+        'Administrator password updated and active sessions revoked',
+      );
+      logAuthEvent('auth.admin_change_password_success', { userId: adminId, ip });
+
+      res.json({
+        changed: true,
+        requiresRelogin: true,
+        envOverrideActive: isAdminEnvConfigured(),
+        message: 'Administrator password updated successfully. Please sign in again with your new password.',
+      });
+    } catch (error) {
+      logAuthEvent('auth.admin_change_password_error', {
+        userId: adminId,
+        ip,
+        message: error instanceof Error ? error.message : 'unknown_error',
+      });
+      res.status(500).json({ error: 'Unable to update administrator password right now.' });
+    }
+  });
 
   // Admin Overview KPIs, Live Charts, Notifications
   app.get('/api/admin/overview', ...adminGuard, async (_req: AuthRequest, res) => {
     try {
       await ensureSeeded();
-      const [allMeds, allOrders, allUsers, allRx] = await Promise.all([
+      const [allMeds, allOrders, allUsers, allRx, recentDoseLogRows] = await Promise.all([
         withDbRetry(() => db.select().from(medicines)),
         withDbRetry(() => db.select().from(orders).orderBy(desc(orders.createdAt))),
         withDbRetry(() =>
@@ -4340,89 +4993,102 @@ async function startServer() {
             .from(prescriptions)
             .orderBy(desc(prescriptions.createdAt)),
         ),
+        withDbRetry(() =>
+          db
+            .select({
+              id: doseLogs.id,
+              medicineName: reminders.medicineName,
+              scheduledDate: doseLogs.scheduledDate,
+              scheduledTime: doseLogs.scheduledTime,
+              status: doseLogs.status,
+              loggedAt: doseLogs.loggedAt,
+              patientName: users.name,
+            })
+            .from(doseLogs)
+            .innerJoin(reminders, eq(doseLogs.reminderId, reminders.id))
+            .innerJoin(users, eq(doseLogs.patientId, users.id))
+            .orderBy(desc(doseLogs.loggedAt))
+            .limit(20),
+        ),
       ]);
 
-      const nowMs = Date.now();
-      const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
       const lowStockMedicines = allMeds.filter(
         (m) => m.stockQuantity != null && m.lowStockThreshold != null && m.stockQuantity <= m.lowStockThreshold,
       );
-      const expiringMedicines = allMeds.filter((m) => {
-        if (!m.expiryDate) return false;
-        const expMs = new Date(`${m.expiryDate}T00:00:00`).getTime();
-        return Number.isFinite(expMs) && expMs <= nowMs + thirtyDaysMs;
-      });
       const pendingPrescriptions = allRx.filter((r) => r.status === 'PENDING');
-      const totalSales = allOrders
-        .filter((o) => o.status !== 'Cancelled')
-        .reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
 
-      // Daily sales (last 7 days)
-      const dailyMap = new Map<string, { label: string; sales: number; orders: number }>();
+      // Daily customers (last 7 days)
+      const dailyCustomerMap = new Map<string, { label: string; date: string; customers: number; activeOrders: number }>();
       for (let i = 6; i >= 0; i--) {
         const d = new Date(Date.now() - i * 24 * 60 * 60 * 1000);
         const key = formatLocalDateISO(d);
-        dailyMap.set(key, {
+        dailyCustomerMap.set(key, {
           label: d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric' }),
-          sales: 0,
-          orders: 0,
+          date: key,
+          customers: 0,
+          activeOrders: 0,
         });
       }
-      // Weekly sales (last 4 weeks)
-      const weeklyBuckets = [3, 2, 1, 0].map((w) => ({
+
+      // Weekly customers (last 4 weeks)
+      const nowMs = Date.now();
+      const weeklyCustomerBuckets = [3, 2, 1, 0].map((w) => ({
         label: w === 0 ? 'This Week' : `${w}w ago`,
         minMs: nowMs - (w + 1) * 7 * 86400000,
         maxMs: nowMs - w * 7 * 86400000,
-        sales: 0,
-        orders: 0,
+        customers: 0,
+        activeOrders: 0,
       }));
-      // Monthly sales (last 6 months)
-      const monthlyMap = new Map<string, { label: string; sales: number; orders: number }>();
+
+      // Monthly customers (last 6 months)
+      const monthlyCustomerMap = new Map<string, { label: string; date: string; customers: number; activeOrders: number }>();
       for (let i = 5; i >= 0; i--) {
         const d = new Date();
         d.setDate(1);
         d.setMonth(d.getMonth() - i);
         const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-        monthlyMap.set(key, {
+        monthlyCustomerMap.set(key, {
           label: d.toLocaleDateString('en-IN', { month: 'short' }),
-          sales: 0,
-          orders: 0,
+          date: key,
+          customers: 0,
+          activeOrders: 0,
         });
       }
 
-      const medRankMap = new Map<string, { medicineName: string; orders: number; quantity: number; revenue: number }>();
+      for (const customer of allUsers) {
+        const created = new Date(customer.createdAt);
+        const createdMs = created.getTime();
+        const dayKey = formatLocalDateISO(created);
+        const dEntry = dailyCustomerMap.get(dayKey);
+        if (dEntry) dEntry.customers += 1;
+        const wEntry = weeklyCustomerBuckets.find((b) => createdMs >= b.minMs && createdMs <= b.maxMs);
+        if (wEntry) wEntry.customers += 1;
+        const monthKey = `${created.getFullYear()}-${String(created.getMonth() + 1).padStart(2, '0')}`;
+        const mEntry = monthlyCustomerMap.get(monthKey);
+        if (mEntry) mEntry.customers += 1;
+      }
 
+      const medRankMap = new Map<string, { medicineName: string; orders: number; quantity: number }>();
       for (const ord of allOrders) {
         if (ord.status === 'Cancelled') continue;
         const created = new Date(ord.createdAt);
         const createdMs = created.getTime();
         const dayKey = formatLocalDateISO(created);
-        const dEntry = dailyMap.get(dayKey);
-        if (dEntry) {
-          dEntry.sales += Number(ord.totalAmount || 0);
-          dEntry.orders += 1;
-        }
-        const wEntry = weeklyBuckets.find((b) => createdMs >= b.minMs && createdMs <= b.maxMs);
-        if (wEntry) {
-          wEntry.sales += Number(ord.totalAmount || 0);
-          wEntry.orders += 1;
-        }
+        const dEntry = dailyCustomerMap.get(dayKey);
+        if (dEntry) dEntry.activeOrders += 1;
+        const wEntry = weeklyCustomerBuckets.find((b) => createdMs >= b.minMs && createdMs <= b.maxMs);
+        if (wEntry) wEntry.activeOrders += 1;
         const monthKey = `${created.getFullYear()}-${String(created.getMonth() + 1).padStart(2, '0')}`;
-        const mEntry = monthlyMap.get(monthKey);
-        if (mEntry) {
-          mEntry.sales += Number(ord.totalAmount || 0);
-          mEntry.orders += 1;
-        }
+        const mEntry = monthlyCustomerMap.get(monthKey);
+        if (mEntry) mEntry.activeOrders += 1;
 
         const prevMed = medRankMap.get(ord.medicineName) ?? {
           medicineName: ord.medicineName,
           orders: 0,
           quantity: 0,
-          revenue: 0,
         };
         prevMed.orders += 1;
         prevMed.quantity += Number(ord.quantity || 1);
-        prevMed.revenue += Number(ord.totalAmount || 0);
         medRankMap.set(ord.medicineName, prevMed);
       }
 
@@ -4443,7 +5109,7 @@ async function startServer() {
             id: `order-${o.id}`,
             type: 'ORDER' as const,
             title: `New order ${o.orderCode}`,
-            detail: `${o.medicineName} · ₹${o.totalAmount}`,
+            detail: `${o.medicineName} · Qty ${o.quantity}`,
             createdAt: o.createdAt,
             severity: 'info' as const,
           })),
@@ -4463,14 +5129,6 @@ async function startServer() {
           createdAt: m.createdAt,
           severity: 'danger' as const,
         })),
-        ...expiringMedicines.slice(0, 5).map((m) => ({
-          id: `exp-${m.id}`,
-          type: 'EXPIRY' as const,
-          title: `Expiry alert: ${m.name}`,
-          detail: `Expiry date: ${m.expiryDate}`,
-          createdAt: m.createdAt,
-          severity: 'warning' as const,
-        })),
       ];
 
       res.json({
@@ -4480,23 +5138,81 @@ async function startServer() {
           registeredCustomers: allUsers.length,
           pendingPrescriptions: pendingPrescriptions.length,
           lowStockMedicines: lowStockMedicines.length,
-          expiringMedicines: expiringMedicines.length,
-          totalSales,
         },
         charts: {
-          dailySales: Array.from(dailyMap.values()),
-          weeklySales: weeklyBuckets.map(({ label, sales, orders }) => ({ label, sales, orders })),
-          monthlySales: Array.from(monthlyMap.values()),
+          dailyCustomers: Array.from(dailyCustomerMap.values()),
+          weeklyCustomers: weeklyCustomerBuckets.map(({ label, customers, activeOrders }) => ({
+            label,
+            customers,
+            activeOrders,
+          })),
+          monthlyCustomers: Array.from(monthlyCustomerMap.values()),
           stockByCategory,
         },
-        topMedicines: Array.from(medRankMap.values()).sort((a, b) => b.revenue - a.revenue).slice(0, 8),
+        topMedicines: Array.from(medRankMap.values()).sort((a, b) => b.orders - a.orders).slice(0, 8),
         lowStockPreview: lowStockMedicines.slice(0, 8),
-        expiringPreview: expiringMedicines.slice(0, 8),
+        recentDoseLogs: recentDoseLogRows,
         notifications,
       });
     } catch (error) {
       console.error('Admin overview failed:', error);
       res.status(500).json({ error: 'Unable to load admin overview.' });
+    }
+  });
+
+  // Administrator Profile (GET & PATCH Name + Age with strict validation)
+  app.get('/api/admin/profile', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const fullUser = await fetchFullUser(req.auth!.userId!);
+      if (!fullUser || fullUser.role !== 'ADMIN') {
+        res.status(404).json({ error: 'Administrator profile not found.' });
+        return;
+      }
+      res.json({ user: fullUser });
+    } catch (error) {
+      console.error('Admin profile fetch failed:', error);
+      res.status(500).json({ error: 'Unable to load administrator profile.' });
+    }
+  });
+
+  app.patch('/api/admin/profile', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      const userId = req.auth!.userId!;
+      const body = req.body ?? {};
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name || name.length < 2 || name.length > 80) {
+        res.status(400).json({ error: 'Full name must be between 2 and 80 characters.', field: 'name' });
+        return;
+      }
+
+      let parsedAge: number | null = null;
+      if (body.age !== undefined && body.age !== null && String(body.age).trim() !== '') {
+        const rawAge = Number(body.age);
+        if (!Number.isInteger(rawAge) || rawAge < 18 || rawAge > 120) {
+          res.status(400).json({ error: 'Age must be a whole number between 18 and 120.', field: 'age' });
+          return;
+        }
+        parsedAge = rawAge;
+      }
+
+      await db
+        .update(users)
+        .set({ name, age: parsedAge })
+        .where(eq(users.id, userId));
+
+      await logAdminAction(
+        req.auth,
+        'ADMIN_PROFILE_UPDATED',
+        'user',
+        userId,
+        `Updated administrator profile (age: ${parsedAge ?? 'unset'})`,
+      );
+
+      const fullUser = await fetchFullUser(userId);
+      res.json({ user: fullUser });
+    } catch (error) {
+      console.error('Admin profile update failed:', error);
+      res.status(500).json({ error: 'Unable to update administrator profile.' });
     }
   });
 
@@ -4553,8 +5269,6 @@ async function startServer() {
       const genericName = typeof b.genericName === 'string' && b.genericName.trim() ? b.genericName.trim() : name;
       const activeIngredient =
         typeof b.activeIngredient === 'string' && b.activeIngredient.trim() ? b.activeIngredient.trim() : genericName;
-      const rawPrice = b.price === undefined || b.price === null || b.price === '' ? 0 : Number(b.price);
-      const price = Number.isFinite(rawPrice) ? Math.max(0, Math.min(100000, Math.round(rawPrice))) : 0;
       const stockQuantity =
         b.stockQuantity === undefined || b.stockQuantity === null || b.stockQuantity === ''
           ? null
@@ -4596,7 +5310,6 @@ async function startServer() {
           maxDailyDosage: typeof b.maxDailyDosage === 'string' && b.maxDailyDosage.trim() ? b.maxDailyDosage.trim() : limits.maxDailyDosage,
           maxDailyDoses: Number(b.maxDailyDoses) > 0 ? Math.floor(Number(b.maxDailyDoses)) : limits.maxDailyDoses,
           notes: typeof b.notes === 'string' && b.notes.trim() ? b.notes.trim() : null,
-          price,
           stockQuantity,
           lowStockThreshold,
           expiryDate,
@@ -4640,13 +5353,7 @@ async function startServer() {
       if (typeof b.dosageForm === 'string' && b.dosageForm.trim()) updates.dosageForm = b.dosageForm.trim();
       if (typeof b.category === 'string' && b.category.trim()) updates.category = b.category.trim();
       if (typeof b.usedFor === 'string') updates.usedFor = b.usedFor.trim() || existing.usedFor;
-      if (typeof b.manufacturer === 'string' && b.manufacturer.trim()) updates.manufacturer = b.manufacturer.trim();
       if (typeof b.notes === 'string') updates.notes = b.notes.trim() || null;
-      if (b.isRxRequired !== undefined) updates.isRxRequired = Boolean(b.isRxRequired);
-      if (b.price !== undefined) {
-        const rawPrice = b.price === null || b.price === '' ? 0 : Number(b.price);
-        updates.price = Number.isFinite(rawPrice) ? Math.max(0, Math.min(100000, Math.round(rawPrice))) : 0;
-      }
       if (b.stockQuantity === null || b.stockQuantity === '') {
         updates.stockQuantity = null;
       } else if (b.stockQuantity !== undefined && Number.isFinite(Number(b.stockQuantity))) {
@@ -5069,41 +5776,46 @@ async function startServer() {
         return;
       }
 
-      if (type === 'sales') {
-        const rows = await db.select().from(orders).where(ne(orders.status, 'Cancelled')).orderBy(desc(orders.createdAt));
-        const byMed = new Map<string, { medicine: string; orders: number; qty: number; revenue: number }>();
-        for (const r of rows) {
-          const prev = byMed.get(r.medicineName) ?? { medicine: r.medicineName, orders: 0, qty: 0, revenue: 0 };
-          prev.orders += 1;
-          prev.qty += r.quantity;
-          prev.revenue += r.totalAmount;
-          byMed.set(r.medicineName, prev);
-        }
-        const summary = Array.from(byMed.values()).sort((a, b) => b.revenue - a.revenue);
+      if (type === 'customers') {
+        const rows = await db
+          .select({
+            id: users.id,
+            name: users.name,
+            email: users.email,
+            phone: users.phone,
+            status: users.status,
+            createdAt: users.createdAt,
+          })
+          .from(users)
+          .where(eq(users.role, 'PATIENT'))
+          .orderBy(desc(users.createdAt));
+
         if (format === 'json') {
-          res.json({ type, generatedAt: new Date().toISOString(), rows: summary });
+          res.json({ type: 'customers', generatedAt: new Date().toISOString(), rows });
           return;
         }
         const lines = [
-          csvRow(['Medicine', 'Orders', 'Quantity Sold', 'Total Revenue (INR)']),
-          ...summary.map((s) => csvRow([s.medicine, s.orders, s.qty, s.revenue])),
+          csvRow(['ID', 'Name', 'Email', 'Phone', 'Status', 'Joined']),
+          ...rows.map((u) =>
+            csvRow([u.id, u.name, u.email, u.phone ?? '', u.status, new Date(u.createdAt).toISOString()]),
+          ),
         ];
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-        res.setHeader('Content-Disposition', `attachment; filename="medibridge-sales-${formatLocalDateISO()}.csv"`);
+        res.setHeader('Content-Disposition', `attachment; filename="medibridge-customers-${formatLocalDateISO()}.csv"`);
         res.send(lines.join('\n'));
         return;
       }
 
-      // Default: inventory
+      // Default: inventory (no manufacturer or Rx Required columns)
       const meds = await db.select().from(medicines).orderBy(medicines.name);
       if (format === 'json') {
         res.json({ type: 'inventory', generatedAt: new Date().toISOString(), rows: meds });
         return;
       }
       const lines = [
-        csvRow(['ID', 'Name', 'Category', 'Dosage Form', 'Strength', 'Manufacturer', 'Price (INR)', 'Stock', 'Low Stock Threshold', 'Expiry Date', 'Rx Required']),
+        csvRow(['ID', 'Name', 'Category', 'Dosage Form', 'Strength', 'Stock', 'Low Stock Threshold']),
         ...meds.map((m) =>
-          csvRow([m.id, m.name, m.category, m.dosageForm, m.strength, m.manufacturer, m.price, m.stockQuantity ?? '', m.lowStockThreshold ?? '', m.expiryDate ?? '', m.isRxRequired ? 'Yes' : 'No']),
+          csvRow([m.id, m.name, m.category, m.dosageForm, m.strength, m.stockQuantity ?? '', m.lowStockThreshold ?? '']),
         ),
       ];
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');

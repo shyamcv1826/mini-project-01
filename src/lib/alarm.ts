@@ -1,15 +1,17 @@
 import type { AlarmTone } from './preferences.ts';
 
 /**
- * Gentle repeating clinical alarm synthesized via the Web Audio API.
- * Avoids external MP3 dependencies that can fail to load in sandboxed or offline browsers.
- * Awaits AudioContext.resume() before scheduling oscillators so chimes are not dropped
- * on browsers that suspend audio after backgrounding or before the first gesture.
+ * Reliable repeating clinical alarm using Web Audio API with an embedded
+ * PCM WAV data-URI <audio> fallback (zero external CDN dependencies).
+ * Handles browser autoplay restrictions gracefully via first-gesture unlock.
  */
 
 let audioCtx: AudioContext | null = null;
 let repeatTimer: number | null = null;
 let activePlayToken = 0;
+let audioUnlocked = false;
+let fallbackAudioEl: HTMLAudioElement | null = null;
+const wavCache = new Map<AlarmTone, string>();
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -23,6 +25,95 @@ function getAudioContext(): AudioContext | null {
   return audioCtx;
 }
 
+function getToneNotes(tone: AlarmTone): Array<{ freq: number; offset: number; duration: number; type: OscillatorType; peak: number }> {
+  if (tone === 'pulse') {
+    return [
+      { freq: 660, offset: 0, duration: 0.16, type: 'triangle', peak: 0.24 },
+      { freq: 660, offset: 0.24, duration: 0.16, type: 'triangle', peak: 0.24 },
+      { freq: 880, offset: 0.48, duration: 0.3, type: 'triangle', peak: 0.24 },
+    ];
+  }
+  if (tone === 'bell') {
+    return [
+      { freq: 783.99, offset: 0, duration: 0.52, type: 'sine', peak: 0.25 },
+      { freq: 1046.5, offset: 0.22, duration: 0.58, type: 'sine', peak: 0.18 },
+    ];
+  }
+  return [
+    { freq: 523.25, offset: 0, duration: 0.28, type: 'sine', peak: 0.22 },
+    { freq: 659.25, offset: 0.22, duration: 0.28, type: 'sine', peak: 0.22 },
+    { freq: 783.99, offset: 0.44, duration: 0.44, type: 'sine', peak: 0.22 },
+  ];
+}
+
+/** Synthesizes a compact mono 16-bit PCM WAV chime as a base64 data URI (no CDN required). */
+function getWavDataUri(tone: AlarmTone): string {
+  const cached = wavCache.get(tone);
+  if (cached) return cached;
+  const sampleRate = 16000;
+  const durationSec = 1.05;
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  const notes = getToneNotes(tone);
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    let sample = 0;
+    for (const n of notes) {
+      const local = t - n.offset;
+      if (local < 0 || local > n.duration) continue;
+      const env =
+        local < 0.03 ? local / 0.03 : Math.max(0, 1 - (local - 0.03) / Math.max(0.01, n.duration - 0.03));
+      const phase = 2 * Math.PI * n.freq * local;
+      const rawWave = n.type === 'triangle' ? (2 / Math.PI) * Math.asin(Math.sin(phase)) : Math.sin(phase);
+      sample += rawWave * env * n.peak;
+    }
+    const clamped = Math.max(-0.98, Math.min(0.98, sample));
+    view.setInt16(44 + i * 2, Math.floor(clamped * 32767), true);
+  }
+
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  const uri = `data:audio/wav;base64,${btoa(binary)}`;
+  wavCache.set(tone, uri);
+  return uri;
+}
+
+function playWavFallback(tone: AlarmTone): void {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return;
+  try {
+    if (!fallbackAudioEl) {
+      fallbackAudioEl = new Audio();
+      fallbackAudioEl.preload = 'auto';
+    }
+    fallbackAudioEl.src = getWavDataUri(tone);
+    fallbackAudioEl.currentTime = 0;
+    void fallbackAudioEl.play().catch(() => {
+      // Autoplay blocked until user interaction
+    });
+  } catch {
+    // Ignore unsupported HTMLAudioElement errors
+  }
+}
+
 async function ensureRunningAudioContext(): Promise<AudioContext | null> {
   const ctx = getAudioContext();
   if (!ctx) return null;
@@ -33,28 +124,16 @@ async function ensureRunningAudioContext(): Promise<AudioContext | null> {
       return null;
     }
   }
-  return ctx.state === 'running' ? ctx : null;
+  if (ctx.state === 'running') {
+    audioUnlocked = true;
+    return ctx;
+  }
+  return null;
 }
 
 function scheduleChimeNotes(ctx: AudioContext, tone: AlarmTone): void {
   const now = ctx.currentTime;
-  const notes =
-    tone === 'pulse'
-      ? [
-          { freq: 660, offset: 0, duration: 0.16, type: 'triangle' as OscillatorType, peak: 0.2 },
-          { freq: 660, offset: 0.24, duration: 0.16, type: 'triangle' as OscillatorType, peak: 0.2 },
-          { freq: 880, offset: 0.48, duration: 0.28, type: 'triangle' as OscillatorType, peak: 0.2 },
-        ]
-      : tone === 'bell'
-        ? [
-            { freq: 783.99, offset: 0, duration: 0.52, type: 'sine' as OscillatorType, peak: 0.22 },
-            { freq: 1046.5, offset: 0.22, duration: 0.58, type: 'sine' as OscillatorType, peak: 0.16 },
-          ]
-        : [
-            { freq: 523.25, offset: 0, duration: 0.28, type: 'sine' as OscillatorType, peak: 0.18 },
-            { freq: 659.25, offset: 0.22, duration: 0.28, type: 'sine' as OscillatorType, peak: 0.18 },
-            { freq: 783.99, offset: 0.44, duration: 0.42, type: 'sine' as OscillatorType, peak: 0.18 },
-          ];
+  const notes = getToneNotes(tone);
 
   for (const n of notes) {
     const osc = ctx.createOscillator();
@@ -76,9 +155,20 @@ function scheduleChimeNotes(ctx: AudioContext, tone: AlarmTone): void {
 
 async function playSingleChimePattern(tone: AlarmTone = 'calm', expectedToken?: number): Promise<void> {
   const ctx = await ensureRunningAudioContext();
-  if (!ctx) return;
   if (expectedToken !== undefined && expectedToken !== activePlayToken) return;
-  scheduleChimeNotes(ctx, tone);
+  if (!ctx) {
+    playWavFallback(tone);
+    return;
+  }
+  try {
+    scheduleChimeNotes(ctx, tone);
+  } catch {
+    playWavFallback(tone);
+  }
+}
+
+export function isAlarmAudioUnlocked(): boolean {
+  return audioUnlocked;
 }
 
 export function playTonePreview(tone: AlarmTone): void {
@@ -92,7 +182,7 @@ export function startAlarmSound(tone: AlarmTone = 'calm'): void {
   void playSingleChimePattern(tone, token);
   repeatTimer = window.setInterval(() => {
     void playSingleChimePattern(tone, token);
-  }, 3200);
+  }, 2800);
 }
 
 export function stopAlarmSound(): void {
@@ -101,13 +191,38 @@ export function stopAlarmSound(): void {
     window.clearInterval(repeatTimer);
     repeatTimer = null;
   }
+  if (fallbackAudioEl) {
+    try {
+      fallbackAudioEl.pause();
+      fallbackAudioEl.currentTime = 0;
+    } catch {
+      // Ignore pause errors
+    }
+  }
 }
 
 export function unlockAudioContext(): void {
   const ctx = getAudioContext();
-  if (!ctx) return;
-  if (ctx.state === 'suspended') {
-    void ctx.resume().catch(() => {});
+  if (ctx) {
+    if (ctx.state === 'suspended') {
+      void ctx
+        .resume()
+        .then(() => {
+          audioUnlocked = ctx.state === 'running';
+        })
+        .catch(() => {});
+    } else if (ctx.state === 'running') {
+      audioUnlocked = true;
+    }
+  }
+  // Prime audio element silently on first gesture for browsers restricting Web Audio autoplay
+  if (typeof window !== 'undefined' && typeof Audio !== 'undefined' && !fallbackAudioEl) {
+    try {
+      fallbackAudioEl = new Audio();
+      fallbackAudioEl.preload = 'auto';
+    } catch {
+      // Ignore
+    }
   }
 }
 

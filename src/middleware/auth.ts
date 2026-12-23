@@ -11,6 +11,7 @@ export interface AuthContext {
   email: string;
   name?: string;
   role: 'PATIENT' | 'DOCTOR' | 'ADMIN' | null;
+  portal?: 'patient' | 'admin';
   status?: 'ACTIVE' | 'SUSPENDED';
   source: 'firebase' | 'session';
 }
@@ -107,6 +108,7 @@ export const requireAuth = async (
         email: dbUser.email,
         name: dbUser.name,
         role: normalizeRole(dbUser.role),
+        portal: payload.portal,
         status: dbUser.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
         source: 'session',
       };
@@ -204,3 +206,34 @@ export const requireRole = (role: 'PATIENT' | 'DOCTOR' | 'ADMIN') => {
     next();
   };
 };
+
+/**
+ * Strict Admin RBAC middleware for all /api/admin/* protected endpoints.
+ * Requires a valid verified token (Firebase ID token or signed session) AND role === 'ADMIN' in PostgreSQL.
+ * Returns 403 Forbidden for unauthenticated or non-admin requests.
+ */
+export const requireAdmin = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ') || !authHeader.slice('Bearer '.length).trim()) {
+    res.status(403).json({ error: 'Forbidden: Administrator access required.' });
+    return;
+  }
+  await requireAuth(req, res, () => {
+    if (
+      !req.auth ||
+      req.auth.userId === null ||
+      req.auth.role !== 'ADMIN' ||
+      (req.auth.source === 'session' && req.auth.portal === 'patient')
+    ) {
+      res.status(403).json({ error: 'Forbidden: Administrator access required.' });
+      return;
+    }
+    next();
+  });
+};
+
+

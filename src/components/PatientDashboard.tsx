@@ -36,6 +36,9 @@ import {
   Lock,
   HeartPulse,
   RefreshCw,
+  FolderHeart,
+  Activity,
+  Upload,
 } from 'lucide-react';
 import type {
   AppUser,
@@ -108,8 +111,9 @@ import { SettingsHub } from './SettingsHub.tsx';
 import { AdherenceChart } from './AdherenceChart.tsx';
 import { DoseActivityBarChart, CategoryDonutChart, type CategorySlice } from './MediStockCharts.tsx';
 import { SearchScanPanel, type RxScanResult, type TabletScanResult } from './SearchScanPanel.tsx';
+import { HealthRecordsPanel } from './HealthRecordsPanel.tsx';
 
-type PatientTab = 'schedule' | 'search' | 'stock' | 'prescriptions' | 'orders' | 'settings';
+type PatientTab = 'schedule' | 'search' | 'stock' | 'prescriptions' | 'records' | 'adherence' | 'orders' | 'settings';
 type ExpiryFilter = 'ALL' | 'EXPIRED' | 'EXPIRING_SOON' | 'VALID';
 
 interface PatientDashboardProps {
@@ -322,6 +326,88 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   const [deleteConfirmOrder, setDeleteConfirmOrder] = useState<OrderRedirectLog | null>(null);
   const [deletingItem, setDeletingItem] = useState(false);
   const [verifyingRxId, setVerifyingRxId] = useState<number | null>(null);
+
+  // Add Prescription workflow state
+  const [showAddRxForm, setShowAddRxForm] = useState(false);
+  const [rxFormTitle, setRxFormTitle] = useState('');
+  const [rxFormDoctor, setRxFormDoctor] = useState('');
+  const [rxFormDate, setRxFormDate] = useState(() => getTodayISO());
+  const [rxFormNotes, setRxFormNotes] = useState('');
+  const [rxFormFile, setRxFormFile] = useState<{
+    name: string;
+    mimeType: string;
+    size: number;
+    dataUrl: string;
+  } | null>(null);
+  const [rxFormError, setRxFormError] = useState<string | null>(null);
+  const [rxFormSaving, setRxFormSaving] = useState(false);
+  const addRxFileRef = useRef<HTMLInputElement>(null);
+
+  // Persistent adherence history state
+  const [adherenceHistory, setAdherenceHistory] = useState<DoseLog[]>([]);
+  const [adherenceSummary, setAdherenceSummary] = useState<{
+    total: number;
+    taken: number;
+    skipped: number;
+    snoozed: number;
+    adherenceRate: number;
+  }>({ total: 0, taken: 0, skipped: 0, snoozed: 0, adherenceRate: 0 });
+  const [adherenceLoading, setAdherenceLoading] = useState(false);
+  const [adherenceFilter, setAdherenceFilter] = useState<'ALL' | 'TAKEN' | 'SKIPPED' | 'SNOOZED'>('ALL');
+
+  const fetchAdherenceHistory = useCallback(async () => {
+    setAdherenceLoading(true);
+    try {
+      const res = await apiFetch<{
+        logs: DoseLog[];
+        summary: { total: number; taken: number; skipped: number; snoozed: number; adherenceRate: number };
+      }>('/api/adherence/history');
+      setAdherenceHistory(res.logs || []);
+      if (res.summary) setAdherenceSummary(res.summary);
+    } catch {
+      // Non-fatal
+    } finally {
+      setAdherenceLoading(false);
+    }
+  }, []);
+
+  const handleAddPrescriptionSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setRxFormError(null);
+    if (!rxFormTitle.trim() && !rxFormFile) {
+      setRxFormError('Enter a prescription title/medicine name or attach a prescription file.');
+      return;
+    }
+    setRxFormSaving(true);
+    try {
+      const res = await apiFetch<{ prescription: Prescription }>('/api/prescriptions', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: rxFormTitle.trim(),
+          medicineNameSnapshot: rxFormTitle.trim() || undefined,
+          doctorName: rxFormDoctor.trim() || undefined,
+          prescriptionDate: rxFormDate || undefined,
+          notes: rxFormNotes.trim() || undefined,
+          fileName: rxFormFile?.name,
+          fileMimeType: rxFormFile?.mimeType,
+          fileSize: rxFormFile?.size,
+          fileDataUrl: rxFormFile?.dataUrl,
+        }),
+      });
+      setPrescriptions((prev) => [res.prescription, ...prev]);
+      setRxFormTitle('');
+      setRxFormDoctor('');
+      setRxFormDate(getTodayISO());
+      setRxFormNotes('');
+      setRxFormFile(null);
+      setShowAddRxForm(false);
+      showToast('Prescription saved.');
+    } catch (err) {
+      setRxFormError(err instanceof Error ? err.message : 'Unable to save prescription.');
+    } finally {
+      setRxFormSaving(false);
+    }
+  };
 
   useEffect(() => {
     setSidebarAvatarError(false);
@@ -646,6 +732,8 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
       apiFetch<{ prescriptions: Prescription[] }>('/api/prescriptions')
         .then((res) => setPrescriptions(res.prescriptions))
         .catch(() => {});
+    } else if (tab === 'adherence') {
+      void fetchAdherenceHistory();
     } else if (tab === 'search') {
       apiFetch<{ medicines: Medicine[] }>('/api/medicines', {}, { requireAuth: false })
         .then((res) => {
@@ -654,7 +742,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
         })
         .catch(() => {});
     }
-  }, [tab]);
+  }, [tab, fetchAdherenceHistory]);
 
   useEffect(() => {
     if ('serviceWorker' in navigator) {
@@ -1112,7 +1200,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
         totalQuantity: 10,
         currentStock: 8,
         lowStockThreshold: 5,
-        imageUrl: '/images/medicines/tablet.jpg',
+        imageUrl: null,
         isRxRequired: false,
         active: true,
         createdAt: new Date().toISOString(),
@@ -1292,11 +1380,12 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
 
         const remRefresh = await apiFetch<{ stockLogs: StockLog[] }>(`/api/reminders?date=${targetDate}`);
         setStockLogs(remRefresh.stockLogs);
+        void fetchAdherenceHistory();
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unable to update dose.');
       }
     },
-    [activeSnoozeMinutes, user.id, showToast, t.taken, t.lowStockAlertTitle, t.snoozed, t.skipped],
+    [activeSnoozeMinutes, user.id, showToast, fetchAdherenceHistory, t.taken, t.lowStockAlertTitle, t.snoozed, t.skipped],
   );
 
   // Sync Service Worker notification actions (Snooze / Mark Taken) back to active tab & cold opens
@@ -1418,21 +1507,37 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     void executeDoseAction(alarm.reminder, alarm.scheduledTime, 'TAKEN');
   };
 
-  const handleAlarmSnooze = (alarm: ActiveAlarm) => {
+  const handleAlarmSnooze = (alarm: ActiveAlarm, minutes?: number) => {
+    const mins = minutes ?? activeSnoozeMinutes;
     stopAlarmSound();
     setActiveAlarm(null);
     if (alarm.isTest || alarm.reminder.id === 0) {
-      showToast(`Test alarm snoozed (${activeSnoozeMinutes} min).`);
+      showToast(`Test alarm snoozed (${mins} min).`);
       return;
     }
-    void executeDoseAction(alarm.reminder, alarm.scheduledTime, 'SNOOZED');
+    void executeDoseAction(alarm.reminder, alarm.scheduledTime, 'SNOOZED', {
+      snoozeMinutes: mins,
+      triggerAt: Date.now() + mins * 60 * 1000,
+    });
   };
 
   const handleAlarmDismiss = (alarm: ActiveAlarm) => {
     stopAlarmSound();
     setActiveAlarm(null);
-    if (alarm.isTest) {
+    if (alarm.isTest || alarm.reminder.id === 0) {
       showToast('Test alarm dismissed.');
+      return;
+    }
+    void executeDoseAction(alarm.reminder, alarm.scheduledTime, 'SKIPPED');
+  };
+
+  const handleToggleAlarmMute = () => {
+    const nextSound = !notifPrefs.soundEnabled;
+    handleNotifPrefsChange({ ...notifPrefs, soundEnabled: nextSound });
+    if (!nextSound) {
+      stopAlarmSound();
+    } else if (activeAlarm) {
+      startAlarmSound(notifPrefs.tone);
     }
   };
 
@@ -2122,7 +2227,9 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     { id: 'schedule', label: 'Dashboard', shortLabel: 'Home', icon: CalendarClock, count: timelineSlots.length || undefined },
     { id: 'search', label: t.navSearch, shortLabel: 'Search', icon: Search },
     { id: 'stock', label: t.navStock, shortLabel: 'Stock', icon: Package, count: lowStockReminders.length + totalExpiryAlerts || undefined },
+    { id: 'adherence', label: 'Adherence Log', shortLabel: 'History', icon: Activity },
     { id: 'prescriptions', label: t.navPrescriptions, shortLabel: 'Rx', icon: FileText, count: activeRxCount || undefined },
+    { id: 'records', label: 'Health Records', shortLabel: 'Records', icon: FolderHeart },
     { id: 'orders', label: t.navOrders, shortLabel: 'Orders', icon: History },
     { id: 'settings', label: t.settings, shortLabel: 'Settings', icon: Settings },
   ];
@@ -2131,7 +2238,9 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     schedule: 'Dashboard',
     search: t.navSearch,
     stock: t.navStock,
+    adherence: 'Adherence Tracking & History',
     prescriptions: t.navPrescriptions,
+    records: 'Health Records',
     orders: t.navOrders,
     settings: t.settings,
   };
@@ -2564,7 +2673,10 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
                 <button
                   type="button"
-                  onClick={() => setTab('stock')}
+                  onClick={() => {
+                    setExpiryFilter('ALL');
+                    setTab('stock');
+                  }}
                   className="text-left group rounded-2xl border border-[#E2EAE8] bg-white p-4 sm:p-5 shadow-[0_2px_10px_rgba(15,47,42,0.04)] hover:border-[#28A46B]/50 hover:-translate-y-0.5 transition-all cursor-pointer"
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -2579,13 +2691,16 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                     {reminders.length}
                   </p>
                   <p className="mt-1 text-[11px] font-medium text-[#199F60]">
-                    +{allMedicines.length} in master catalogue
+                    View scheduled list →
                   </p>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setTab('stock')}
+                  onClick={() => {
+                    setExpiryFilter('ALL');
+                    setTab('stock');
+                  }}
                   className="text-left group rounded-2xl border border-[#E2EAE8] bg-white p-4 sm:p-5 shadow-[0_2px_10px_rgba(15,47,42,0.04)] hover:border-amber-300 hover:-translate-y-0.5 transition-all cursor-pointer"
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -2600,13 +2715,16 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                     {lowStockReminders.length}
                   </p>
                   <p className={`mt-1 text-[11px] font-medium ${lowStockReminders.length > 0 ? 'text-amber-600' : 'text-slate-400'}`}>
-                    {lowStockReminders.length > 0 ? `${lowStockReminders.length} need urgent refill` : 'Inventory stocked'}
+                    {lowStockReminders.length > 0 ? `${lowStockReminders.length} need refill →` : 'Inventory stocked'}
                   </p>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setExpiryFilter(expiredReminders.length > 0 ? 'EXPIRED' : 'EXPIRING_SOON')}
+                  onClick={() => {
+                    setExpiryFilter(expiredReminders.length > 0 ? 'EXPIRED' : 'EXPIRING_SOON');
+                    setTab('stock');
+                  }}
                   className="text-left group rounded-2xl border border-[#E2EAE8] bg-white p-4 sm:p-5 shadow-[0_2px_10px_rgba(15,47,42,0.04)] hover:border-red-300 hover:-translate-y-0.5 transition-all cursor-pointer"
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -2621,11 +2739,15 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                     {totalExpiryAlerts}
                   </p>
                   <p className={`mt-1 text-[11px] font-medium ${expiredReminders.length > 0 ? 'text-red-600' : 'text-slate-400'}`}>
-                    {expiredReminders.length} expired · {expiringSoonReminders.length} soon
+                    {expiredReminders.length} expired · {expiringSoonReminders.length} soon →
                   </p>
                 </button>
 
-                <div className="rounded-2xl border border-[#E2EAE8] bg-white p-4 sm:p-5 shadow-[0_2px_10px_rgba(15,47,42,0.04)]">
+                <button
+                  type="button"
+                  onClick={() => setTab('adherence')}
+                  className="text-left group rounded-2xl border border-[#E2EAE8] bg-white p-4 sm:p-5 shadow-[0_2px_10px_rgba(15,47,42,0.04)] hover:border-teal-300 hover:-translate-y-0.5 transition-all cursor-pointer"
+                >
                   <div className="flex items-start justify-between gap-2">
                     <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                       Doses Today
@@ -2639,9 +2761,9 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                     <span className="text-base font-medium text-slate-400">/{timelineSlots.length}</span>
                   </p>
                   <p className="mt-1 text-[11px] font-medium text-[#199F60]">
-                    ▲ {timelineSlots.length > 0 ? Math.round((takenCount / timelineSlots.length) * 100) : 0}% adherence today
+                    ▲ {timelineSlots.length > 0 ? Math.round((takenCount / timelineSlots.length) * 100) : 0}% · view dose log →
                   </p>
-                </div>
+                </button>
               </div>
 
               {/* Compact Quick Actions + Next Dose Countdown + Template Picker Bar */}
@@ -3450,19 +3572,305 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
             </div>
           )}
 
+          {/* ==================== ADHERENCE TRACKING & HISTORY ==================== */}
+          {tab === 'adherence' && (
+            <section className="space-y-5">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Adherence Rate</p>
+                  <p className="mt-1.5 font-display text-2xl font-bold text-[#0D9488] tabular-nums">
+                    {adherenceSummary.adherenceRate}%
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">{adherenceSummary.total} logged events</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAdherenceFilter((f) => (f === 'TAKEN' ? 'ALL' : 'TAKEN'))}
+                  className={`text-left rounded-2xl border p-4 shadow-sm cursor-pointer transition-all ${
+                    adherenceFilter === 'TAKEN' ? 'border-emerald-400 bg-emerald-50/50' : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Taken</p>
+                  <p className="mt-1.5 font-display text-2xl font-bold text-emerald-700 tabular-nums">
+                    {adherenceSummary.taken}
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdherenceFilter((f) => (f === 'SNOOZED' ? 'ALL' : 'SNOOZED'))}
+                  className={`text-left rounded-2xl border p-4 shadow-sm cursor-pointer transition-all ${
+                    adherenceFilter === 'SNOOZED' ? 'border-amber-400 bg-amber-50/50' : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-amber-700">Snoozed</p>
+                  <p className="mt-1.5 font-display text-2xl font-bold text-amber-700 tabular-nums">
+                    {adherenceSummary.snoozed}
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdherenceFilter((f) => (f === 'SKIPPED' ? 'ALL' : 'SKIPPED'))}
+                  className={`text-left rounded-2xl border p-4 shadow-sm cursor-pointer transition-all ${
+                    adherenceFilter === 'SKIPPED' ? 'border-slate-400 bg-slate-100' : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Skipped</p>
+                  <p className="mt-1.5 font-display text-2xl font-bold text-slate-700 tabular-nums">
+                    {adherenceSummary.skipped}
+                  </p>
+                </button>
+              </div>
+
+              <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-6 py-4">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900">Persistent Dose History</h2>
+                    <p className="text-xs text-slate-500">Every Taken, Skipped, and Snoozed event with medicine names</p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {(['ALL', 'TAKEN', 'SNOOZED', 'SKIPPED'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setAdherenceFilter(st)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                          adherenceFilter === st
+                            ? 'bg-[#0D9488] text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {st === 'ALL' ? 'All' : st.charAt(0) + st.slice(1).toLowerCase()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {adherenceLoading ? (
+                  <div className="px-6 py-10 text-center text-xs text-slate-500">Loading adherence history…</div>
+                ) : (() => {
+                    const filtered =
+                      adherenceFilter === 'ALL'
+                        ? adherenceHistory
+                        : adherenceHistory.filter((row) => row.status === adherenceFilter);
+                    if (filtered.length === 0) {
+                      return (
+                        <div className="px-6 py-12 text-center">
+                          <Activity className="h-8 w-8 mx-auto text-slate-300" />
+                          <p className="mt-2 text-sm font-semibold text-slate-900">No logged dose events yet</p>
+                          <p className="mt-1 text-xs text-slate-500">
+                            Mark a dose Taken, Snoozed, or Skipped on your dashboard to track adherence here.
+                          </p>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
+                              <th className="px-6 py-3">Medicine</th>
+                              <th className="px-4 py-3">Status</th>
+                              <th className="px-4 py-3">Scheduled</th>
+                              <th className="px-6 py-3 text-right">Logged At</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 text-sm">
+                            {filtered.map((entry) => (
+                              <tr key={entry.id} className="hover:bg-slate-50/60">
+                                <td className="px-6 py-3.5 font-semibold text-slate-900">
+                                  {entry.medicineName || `Reminder #${entry.reminderId}`}
+                                </td>
+                                <td className="px-4 py-3.5">
+                                  <span
+                                    className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                      entry.status === 'TAKEN'
+                                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                        : entry.status === 'SNOOZED'
+                                          ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                          : 'bg-slate-100 text-slate-700 border border-slate-200'
+                                    }`}
+                                  >
+                                    {entry.status === 'TAKEN'
+                                      ? 'Taken'
+                                      : entry.status === 'SNOOZED'
+                                        ? 'Snoozed'
+                                        : 'Skipped'}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-3.5 text-xs text-slate-600 tabular-nums">
+                                  {entry.scheduledDate} · {formatTime12h(entry.scheduledTime)}
+                                  {entry.snoozedUntil ? ` (until ${entry.snoozedUntil})` : ''}
+                                </td>
+                                <td className="px-6 py-3.5 text-right text-xs text-slate-500 tabular-nums">
+                                  {formatDateTimeShort(entry.loggedAt)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  })()}
+              </div>
+            </section>
+          )}
+
+          {/* ==================== HEALTH RECORDS ==================== */}
+          {tab === 'records' && (
+            <HealthRecordsPanel
+              blurPreviews={privacyPrefs.blurSensitivePreviews}
+              onToast={(_type, message) => showToast(message)}
+            />
+          )}
+
           {/* ==================== PRESCRIPTIONS ==================== */}
           {tab === 'prescriptions' && (
             <section className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-sm">
-              <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
-                <h2 className="font-display text-base font-bold text-slate-900">{t.navPrescriptions}</h2>
-                <button
-                  type="button"
-                  onClick={() => setTab('search')}
-                  className="text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer"
-                >
-                  {t.browseCatalog}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
+                <div>
+                  <h2 className="font-display text-base font-bold text-slate-900">{t.navPrescriptions}</h2>
+                  <p className="text-xs text-slate-500">Add a prescription or upload a photo for verification</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRxFormError(null);
+                      setShowAddRxForm((prev) => !prev);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#0D9488] px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{showAddRxForm ? 'Close Form' : 'Add Prescription'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab('search')}
+                    className="text-xs font-semibold text-[#0D9488] hover:underline cursor-pointer px-2"
+                  >
+                    {t.browseCatalog}
+                  </button>
+                </div>
               </div>
+
+              {showAddRxForm && (
+                <form onSubmit={handleAddPrescriptionSubmit} noValidate className="border-b border-slate-200 bg-[#F8FAFC] p-6 space-y-4">
+                  {rxFormError && (
+                    <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700">
+                      {rxFormError}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                    <div>
+                      <label htmlFor="rx-form-title" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Title / Medicine Name *
+                      </label>
+                      <input
+                        id="rx-form-title"
+                        type="text"
+                        value={rxFormTitle}
+                        onChange={(e) => {
+                          setRxFormTitle(e.target.value);
+                          setRxFormError(null);
+                        }}
+                        placeholder="e.g. Amoxicillin 500mg"
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-[#0D9488] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rx-form-doctor" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Doctor Name (optional)
+                      </label>
+                      <input
+                        id="rx-form-doctor"
+                        type="text"
+                        value={rxFormDoctor}
+                        onChange={(e) => setRxFormDoctor(e.target.value)}
+                        placeholder="e.g. Dr. Mehta"
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-[#0D9488] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rx-form-date" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Prescription Date
+                      </label>
+                      <input
+                        id="rx-form-date"
+                        type="date"
+                        value={rxFormDate}
+                        onChange={(e) => setRxFormDate(e.target.value)}
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-[#0D9488] focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 lg:col-span-3">
+                      <label htmlFor="rx-form-notes" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Notes (optional)
+                      </label>
+                      <input
+                        id="rx-form-notes"
+                        type="text"
+                        value={rxFormNotes}
+                        onChange={(e) => setRxFormNotes(e.target.value)}
+                        placeholder="Dosage notes or refill instructions"
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-[#0D9488] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => addRxFileRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-teal-600 bg-white px-3.5 py-2 font-semibold text-[#0D9488] hover:bg-teal-50 cursor-pointer"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>{rxFormFile ? 'Change File' : 'Upload Photo / PDF (optional)'}</span>
+                      </button>
+                      <input
+                        ref={addRxFileRef}
+                        type="file"
+                        accept="application/pdf,image/jpeg,image/png"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          if (file.size > 2 * 1024 * 1024) {
+                            setRxFormError('Prescription file must be under 2 MB.');
+                            return;
+                          }
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            if (typeof reader.result === 'string') {
+                              setRxFormFile({
+                                name: file.name,
+                                mimeType: file.type,
+                                size: file.size,
+                                dataUrl: reader.result,
+                              });
+                              if (!rxFormTitle.trim()) {
+                                setRxFormTitle(file.name.replace(/\.[^/.]+$/, '').slice(0, 80));
+                              }
+                            }
+                          };
+                          reader.readAsDataURL(file);
+                        }}
+                      />
+                      {rxFormFile && (
+                        <span className="text-slate-700 truncate max-w-[200px]">{rxFormFile.name}</span>
+                      )}
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={rxFormSaving}
+                      className="rounded-xl bg-[#0D9488] px-5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      {rxFormSaving ? 'Saving…' : 'Save Prescription'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
               {prescriptions.length === 0 ? (
                 <div className="px-6 py-12 text-center">
                   <FileText className="h-8 w-8 mx-auto text-slate-300" strokeWidth={1.5} />
@@ -3831,6 +4239,8 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
       <DoseAlarmModal
         alarm={activeAlarm}
         snoozeMinutes={activeSnoozeMinutes}
+        soundEnabled={notifPrefs.soundEnabled}
+        onToggleMute={handleToggleAlarmMute}
         onMarkTaken={handleAlarmMarkTaken}
         onSnooze={handleAlarmSnooze}
         onDismiss={handleAlarmDismiss}

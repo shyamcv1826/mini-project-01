@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 300" width="480" height="300" role="img" aria-label="Omez 20 (Omeprazole)">
+  <defs>
+    <linearGradient id="bg-17" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="hsl(139, 52%, 96%)"/>
+      <stop offset="100%" stop-color="hsl(139, 42%, 91%)"/>
+    </linearGradient>
+    <pattern id="dots-17" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="hsl(139, 68%, 32%)" fill-opacity="0.07"/>
+    </pattern>
+  </defs>
+  <rect width="480" height="300" rx="20" fill="url(#bg-17)"/>
+  <rect width="480" height="300" rx="20" fill="url(#dots-17)"/>
+  <rect x="0" y="0" width="480" height="14" rx="4" fill="hsl(139, 68%, 32%)"/>
+  <rect x="0" y="10" width="160" height="4" fill="hsl(184, 70%, 46%)"/>
+  <circle cx="388" cy="148" r="96" fill="#FFFFFF" fill-opacity="0.62"/>
+  <circle cx="388" cy="148" r="76" fill="hsl(139, 68%, 32%)" fill-opacity="0.06"/>
+  
+      <g transform="translate(388, 128) rotate(11)">
+        <rect x="-56" y="-22" width="112" height="44" rx="22" fill="#FFFFFF" stroke="hsl(139, 68%, 32%)" stroke-width="2.5"/>
+        <path d="M -34 -22 H 0 V 22 H -34 A 22 22 0 0 1 -34 -22 Z" fill="hsl(139, 62%, 44%)"/>
+        <path d="M 0 -22 H 34 A 22 22 0 0 1 34 22 H 0 Z" fill="hsl(294, 58%, 50%)"/>
+        <rect x="-38" y="-13" width="30" height="7" rx="3.5" fill="rgba(255,255,255,0.45)"/>
+        <rect x="6" y="-13" width="28" height="7" rx="3.5" fill="rgba(255,255,255,0.35)"/>
+      </g>
+      <g transform="translate(342, 184) rotate(-6.6) scale(0.74)">
+        <rect x="-56" y="-22" width="112" height="44" rx="22" fill="#FFFFFF" stroke="hsl(139, 68%, 32%)" stroke-width="2"/>
+        <path d="M -34 -22 H 0 V 22 H -34 A 22 22 0 0 1 -34 -22 Z" fill="hsl(184, 70%, 46%)"/>
+        <path d="M 0 -22 H 34 A 22 22 0 0 1 34 22 H 0 Z" fill="hsl(139, 42%, 91%)"/>
+        <rect x="-36" y="-12" width="26" height="6" rx="3" fill="rgba(255,255,255,0.45)"/>
+      </g>
+    
+  <rect x="34" y="42" width="142" height="24" rx="6" fill="hsl(139, 68%, 32%)" fill-opacity="0.12"/>
+  <text x="44" y="58" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" font-weight="700" letter-spacing="0.6" fill="hsl(139, 68%, 32%)">CAPSULE · 20 mg</text>
+  <text x="34" y="122" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="25" font-weight="800" fill="hsl(139, 38%, 16%)">Omez 20 (Omeprazole)</text>
+  <text x="34" y="155" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="600" fill="hsl(139, 18%, 42%)">Omeprazole Magnesium</text>
+  <line x1="34" y1="242" x2="296" y2="242" stroke="hsl(139, 68%, 32%)" stroke-opacity="0.16" stroke-width="1.5"/>
+  <text x="34" y="264" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="700" fill="hsl(139, 68%, 32%)">Digestive Health</text>
+  <text x="34" y="281" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="10.5" font-weight="500" fill="hsl(139, 18%, 42%)">Dr. Reddy’s · Pack of 20</text>
+  <rect x="394" y="256" width="62" height="22" rx="6" fill="hsl(139, 68%, 32%)"/>
+  <text x="425" y="271" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5" font-weight="700" fill="#FFFFFF">MB-018</text>
+</svg>

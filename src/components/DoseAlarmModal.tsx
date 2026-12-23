@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { BellRing, Check, Clock, X, ShieldAlert, CalendarX2, AlertTriangle } from 'lucide-react';
+import { BellRing, Check, Clock, X, ShieldAlert, CalendarX2, AlertTriangle, Volume2, VolumeX } from 'lucide-react';
 import type { Reminder } from '../types.ts';
 import { formatMealRelation, formatTime12h } from '../lib/utils.ts';
 import { getDosageLimitStatus, getExpiryStatus } from '../lib/safety.ts';
@@ -17,14 +17,18 @@ export interface ActiveAlarm {
 interface DoseAlarmModalProps {
   alarm: ActiveAlarm | null;
   snoozeMinutes?: number;
+  soundEnabled?: boolean;
+  onToggleMute?: () => void;
   onMarkTaken: (alarm: ActiveAlarm) => void;
-  onSnooze: (alarm: ActiveAlarm) => void;
+  onSnooze: (alarm: ActiveAlarm, minutes?: number) => void;
   onDismiss: (alarm: ActiveAlarm) => void;
 }
 
 export function DoseAlarmModal({
   alarm,
   snoozeMinutes = 15,
+  soundEnabled = true,
+  onToggleMute,
   onMarkTaken,
   onSnooze,
   onDismiss,
@@ -77,17 +81,31 @@ export function DoseAlarmModal({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setConfirmOverLimit(false);
-              onDismiss(alarm);
-            }}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-white/80 hover:bg-white/15 hover:text-white cursor-pointer"
-            aria-label="Dismiss alarm"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {onToggleMute && (
+              <button
+                type="button"
+                onClick={onToggleMute}
+                className="inline-flex items-center gap-1 rounded-lg bg-white/15 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/25 cursor-pointer"
+                aria-label={soundEnabled ? 'Mute alarm sound' : 'Unmute alarm sound'}
+                title={soundEnabled ? 'Mute alarm sound' : 'Unmute alarm sound'}
+              >
+                {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+                <span>{soundEnabled ? 'Sound On' : 'Muted'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmOverLimit(false);
+                onDismiss(alarm);
+              }}
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-white/80 hover:bg-white/15 hover:text-white cursor-pointer"
+              aria-label="Dismiss alarm"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="p-6 space-y-4">
@@ -182,25 +200,34 @@ export function DoseAlarmModal({
               <Check className="h-4 w-4" />
               <span>{confirmOverLimit ? t.proceedAnyway : t.alarmMarkTaken}</span>
             </button>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmOverLimit(false);
-                  onSnooze(alarm);
-                }}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors cursor-pointer"
-              >
-                <Clock className="h-3.5 w-3.5" />
-                <span>{snoozeMinutes === 15 ? t.alarmSnooze : `Snooze (${snoozeMinutes} min)`}</span>
-              </button>
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-3 gap-2">
+                {[5, 10, 15].map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => {
+                      setConfirmOverLimit(false);
+                      onSnooze(alarm, mins);
+                    }}
+                    className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                      snoozeMinutes === mins
+                        ? 'border-amber-400 bg-amber-100 text-amber-950'
+                        : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                    }`}
+                  >
+                    <Clock className="h-3 w-3" />
+                    <span>{mins} min</span>
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={() => {
                   setConfirmOverLimit(false);
                   onDismiss(alarm);
                 }}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
               >
                 {t.alarmDismiss}
               </button>
