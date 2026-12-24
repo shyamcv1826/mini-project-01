@@ -35,24 +35,32 @@ export function resolveMedicineImage(src?: string | null, _dosageForm?: string |
   if (!src || typeof src !== 'string') return '';
   const trimmed = src.trim();
   if (!trimmed) return '';
-  if (GENERIC_FALLBACK_PATHS.has(trimmed)) return '';
+  const basePath = trimmed.split('?')[0] ?? trimmed;
+  if (GENERIC_FALLBACK_PATHS.has(basePath)) return '';
   if (trimmed.startsWith('data:image/')) return trimmed;
   if (trimmed.startsWith('/images/medicines/')) return trimmed;
   if (trimmed.startsWith('/assets/')) return trimmed;
   if (trimmed.startsWith('/images/')) return trimmed;
+  if (/^https:\/\/[^\s]+$/i.test(trimmed)) return trimmed;
   return '';
 }
 
 /**
- * Checks whether a submitted medicine image URL is a trusted local asset path.
+ * Checks whether a submitted medicine image URL is a trusted local asset path or HTTPS URL.
+ * Rejects local filesystem paths (e.g. C:\..., /tmp/...) and generic fallback stock images.
  */
 export function isAllowedMedicineImageUrl(url: unknown): url is string {
   if (typeof url !== 'string') return false;
   const trimmed = url.trim();
-  if (!trimmed || GENERIC_FALLBACK_PATHS.has(trimmed)) return false;
+  if (!trimmed) return false;
+  const basePath = trimmed.split('?')[0] ?? trimmed;
+  if (GENERIC_FALLBACK_PATHS.has(basePath)) return false;
+  if (trimmed.includes('..') || trimmed.includes('\\')) return false;
   return (
     trimmed.startsWith('/images/medicines/') ||
     trimmed.startsWith('/assets/') ||
-    trimmed.startsWith('/images/')
+    trimmed.startsWith('/images/') ||
+    /^https:\/\/[^\s]+$/i.test(trimmed)
   );
 }
+

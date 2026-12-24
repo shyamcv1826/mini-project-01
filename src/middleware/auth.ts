@@ -41,20 +41,45 @@ export async function isTokenRevokedForUser(userId: number, issuedAtMs: number):
   return issuedAtMs <= revokedAfterMs;
 }
 
+export const SESSION_COOKIE_NAME = 'mb_session';
+
+export function parseCookiesFromHeader(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+export function extractRequestAuthToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice('Bearer '.length).trim();
+    if (bearer) return bearer;
+  }
+  const cookies = parseCookiesFromHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  return cookieToken || null;
+}
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Unauthorized: Missing bearer token' });
-    return;
-  }
-
-  const token = authHeader.slice('Bearer '.length).trim();
+  const token = extractRequestAuthToken(req);
   if (!token) {
-    res.status(401).json({ error: 'Unauthorized: Empty bearer token' });
+    res.status(401).json({ error: 'Unauthorized: Authentication required.' });
     return;
   }
 
@@ -209,17 +234,18 @@ export const requireRole = (role: 'PATIENT' | 'DOCTOR' | 'ADMIN') => {
 
 /**
  * Strict Admin RBAC middleware for all /api/admin/* protected endpoints.
- * Requires a valid verified token (Firebase ID token or signed session) AND role === 'ADMIN' in PostgreSQL.
- * Returns 403 Forbidden for unauthenticated or non-admin requests.
+ * Requires a valid verified token (Authorization Bearer or HttpOnly session cookie)
+ * AND role === 'ADMIN' in PostgreSQL.
+ * Returns 401 Unauthorized for unauthenticated requests, and 403 Forbidden for non-admin accounts.
  */
 export const requireAdmin = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ') || !authHeader.slice('Bearer '.length).trim()) {
-    res.status(403).json({ error: 'Forbidden: Administrator access required.' });
+  const token = extractRequestAuthToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Unauthorized: Administrator sign-in required.' });
     return;
   }
   await requireAuth(req, res, () => {
@@ -235,5 +261,6 @@ export const requireAdmin = async (
     next();
   });
 };
+
 
 

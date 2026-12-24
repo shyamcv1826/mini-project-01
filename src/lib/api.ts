@@ -29,6 +29,7 @@ async function rotateAccessToken(): Promise<string | null> {
     try {
       const res = await fetch('/api/auth/refresh', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refreshToken: inMemoryRefreshToken }),
       });
@@ -84,7 +85,7 @@ export async function apiFetch<T = unknown>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(input, { ...init, headers });
+  const res = await fetch(input, { ...init, headers, credentials: init.credentials ?? 'include' });
 
   // Attempt single-flight rotating token refresh on expired short-lived access tokens
   if (

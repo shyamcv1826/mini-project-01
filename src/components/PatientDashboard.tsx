@@ -689,15 +689,17 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
 
     const token = getSessionToken();
     let es: EventSource | null = null;
-    if (token && typeof EventSource !== 'undefined') {
-      es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+    if (typeof EventSource !== 'undefined') {
+      const sseUrl = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+      es = new EventSource(sseUrl, { withCredentials: true });
       es.onmessage = (evt) => {
         try {
           const parsed = JSON.parse(evt.data) as { type?: string };
           if (
             parsed.type === 'medicine_updated' ||
             parsed.type === 'order_updated' ||
-            parsed.type === 'prescription_updated'
+            parsed.type === 'prescription_updated' ||
+            parsed.type === 'customer_updated'
           ) {
             void refreshLiveData();
           }
@@ -711,7 +713,7 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
       if (document.visibilityState === 'visible') {
         void refreshLiveData();
       }
-    }, 25_000);
+    }, 15_000);
 
     return () => {
       active = false;
@@ -1717,29 +1719,13 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
   };
 
   const handleMedicineScheduleClick = (med: Medicine) => {
-    if (med.isRxRequired) {
-      const verifiedRx = findVerifiedPrescriptionFor({ medicineId: med.id, name: med.name });
-      if (!verifiedRx) {
-        const latest = findLatestPrescriptionFor({ medicineId: med.id, name: med.name });
-        if (latest?.status === 'PENDING') {
-          showToast(`Pending Verification: verify your prescription before scheduling ${med.name}.`);
-          setTab('prescriptions');
-          return;
-        }
-        setRxGate({ medicine: med, intent: 'schedule' });
-        return;
-      }
-      setEditReminder(null);
-      setDraftMedicineName(null);
-      setPrefillMedicine(med);
-      setPrefillRxId(verifiedRx.id);
-      setAddReminderOpen(true);
-      return;
-    }
+    const optionalRx = med.isRxRequired
+      ? findVerifiedPrescriptionFor({ medicineId: med.id, name: med.name })
+      : undefined;
     setEditReminder(null);
     setDraftMedicineName(null);
     setPrefillMedicine(med);
-    setPrefillRxId(null);
+    setPrefillRxId(optionalRx?.id ?? null);
     setAddReminderOpen(true);
   };
 
@@ -2377,11 +2363,52 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
     <div className="min-h-screen flex overflow-x-hidden bg-[#ECF2F1] text-[#0F2F2A]">
       {/* Deep Forest-Emerald Desktop Sidebar (MediStock aesthetic) */}
       <aside className="hidden lg:flex w-64 shrink-0 flex-col bg-[#0D2F29] text-white">
-        <div className="flex items-center px-6 py-6">
+        {/* Top Sidebar Header: Brand Logo + User Profile Summary */}
+        <div className="border-b border-white/10 px-5 pt-5 pb-4 space-y-3.5">
           <BrandLogo sizeClass="h-9 w-9" showWordmark onDark wordmarkClassName="text-base" />
+          <div className="rounded-xl bg-[#143B34] border border-white/10 p-2.5 space-y-2">
+            <button
+              type="button"
+              onClick={() => setTab('settings')}
+              className="w-full flex items-center gap-2.5 text-left cursor-pointer"
+            >
+              <div className="h-9 w-9 shrink-0 rounded-full overflow-hidden bg-[#1D4B43] border border-emerald-400/30 flex items-center justify-center text-emerald-100 text-xs font-bold">
+                {user.avatarUrl && !sidebarAvatarError ? (
+                  <img
+                    src={user.avatarUrl}
+                    alt={user.name}
+                    onError={() => setSidebarAvatarError(true)}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <span>{userInitials}</span>
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-semibold text-white">{user.name}</p>
+                <p className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-300">
+                  <span>Patient</span>
+                  {user.patientProfile?.bloodGroup && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{user.patientProfile.bloodGroup}</span>
+                    </>
+                  )}
+                </p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="w-full flex items-center justify-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/15 px-2.5 py-1.5 text-[11px] font-medium text-[#D5E7E2] transition-colors cursor-pointer"
+            >
+              <LogOut className="h-3 w-3" />
+              <span>{t.signOut}</span>
+            </button>
+          </div>
         </div>
 
-        <nav className="flex-1 px-3 py-2 space-y-1">
+        <nav className="flex-1 px-3 py-3 space-y-1 overflow-y-auto">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -2422,52 +2449,11 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
         </nav>
 
         {/* Language selector */}
-        <div className="mx-3 mb-3 rounded-xl bg-[#143B34] border border-white/10 p-3">
+        <div className="mx-3 mb-4 rounded-xl bg-[#143B34] border border-white/10 p-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-[#A9C4BD]">{t.language}</span>
             <LanguageSwitcher value={language} onChange={setLanguage} compact />
           </div>
-        </div>
-
-        {/* Bottom User Profile */}
-        <div className="border-t border-white/10 p-4 space-y-2.5">
-          <button
-            type="button"
-            onClick={() => setTab('settings')}
-            className="w-full flex items-center gap-3 rounded-xl px-1.5 py-1.5 text-left hover:bg-[#153D36] transition-colors cursor-pointer"
-          >
-            <div className="h-9 w-9 shrink-0 rounded-full overflow-hidden bg-[#1D4B43] border border-emerald-400/30 flex items-center justify-center text-emerald-100 text-xs font-bold">
-              {user.avatarUrl && !sidebarAvatarError ? (
-                <img
-                  src={user.avatarUrl}
-                  alt={user.name}
-                  onError={() => setSidebarAvatarError(true)}
-                  className="h-full w-full object-cover"
-                />
-              ) : (
-                <span>{userInitials}</span>
-              )}
-            </div>
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-white">{user.name}</p>
-              <p className="truncate text-[11px] text-[#8FB0A8]">
-                {[
-                  user.patientProfile?.age ? `${user.patientProfile.age} yrs` : null,
-                  user.patientProfile?.bloodGroup ? user.patientProfile.bloodGroup : null,
-                ]
-                  .filter(Boolean)
-                  .join(' · ') || 'Patient'}
-              </p>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={onSignOut}
-            className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-[#9AB5AE] hover:bg-[#153D36] hover:text-white transition-colors cursor-pointer"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            <span>{t.signOut}</span>
-          </button>
         </div>
       </aside>
 
@@ -2478,21 +2464,61 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
           onClick={() => setMobileNavOpen(false)}
         >
           <aside
-            className="flex h-full w-64 flex-col bg-white border-r border-slate-200 shadow-xl"
+            className="flex h-full w-72 max-w-[82vw] flex-col bg-white border-r border-slate-200 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-              <BrandLogo sizeClass="h-8 w-8" showWordmark wordmarkClassName="text-base" />
-              <button
-                type="button"
-                onClick={() => setMobileNavOpen(false)}
-                className="p-1.5 text-slate-500 cursor-pointer"
-                aria-label="Close navigation"
-              >
-                <X className="h-5 w-5" />
-              </button>
+            {/* Top Mobile Drawer Header: Logo + Profile Summary */}
+            <div className="px-4 pt-4 pb-3 border-b border-slate-200 space-y-3 bg-[#F8FAFC]">
+              <div className="flex items-center justify-between">
+                <BrandLogo sizeClass="h-8 w-8" showWordmark wordmarkClassName="text-base" />
+                <button
+                  type="button"
+                  onClick={() => setMobileNavOpen(false)}
+                  className="p-1.5 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  aria-label="Close navigation"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTab('settings');
+                    setMobileNavOpen(false);
+                  }}
+                  className="w-full flex items-center gap-2.5 text-left cursor-pointer"
+                >
+                  <div className="h-9 w-9 shrink-0 rounded-full overflow-hidden bg-teal-50 border border-teal-200 flex items-center justify-center text-teal-800 text-xs font-bold">
+                    {user.avatarUrl && !sidebarAvatarError ? (
+                      <img
+                        src={user.avatarUrl}
+                        alt={user.name}
+                        onError={() => setSidebarAvatarError(true)}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <span>{userInitials}</span>
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-bold text-slate-900">{user.name}</p>
+                    <p className="truncate text-[10px] font-medium text-[#0D9488]">
+                      Patient · {user.email}
+                    </p>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <LogOut className="h-3 w-3" />
+                  <span>{t.signOut}</span>
+                </button>
+              </div>
             </div>
-            <nav className="flex-1 p-3 space-y-1">
+            <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 return (
@@ -2503,29 +2529,26 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                       setTab(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium cursor-pointer ${
-                      tab === item.id ? 'bg-teal-50 text-teal-800' : 'text-slate-600'
+                    className={`w-full flex items-center justify-between gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium cursor-pointer ${
+                      tab === item.id ? 'bg-teal-50 text-teal-800' : 'text-slate-600 hover:bg-slate-50'
                     }`}
                   >
-                    <Icon className="h-4 w-4" />
-                    <span>{item.label}</span>
+                    <span className="flex items-center gap-2.5">
+                      <Icon className="h-4 w-4" />
+                      <span>{item.label}</span>
+                    </span>
+                    {item.count !== undefined && (
+                      <span className="font-mono text-[11px] tabular-nums text-slate-500">{item.count}</span>
+                    )}
                   </button>
                 );
               })}
             </nav>
-            <div className="p-3 border-t border-slate-200 space-y-2.5">
+            <div className="p-3 border-t border-slate-200">
               <div className="flex items-center justify-between px-1">
                 <span className="text-xs text-slate-600">{t.language}</span>
                 <LanguageSwitcher value={language} onChange={setLanguage} compact />
               </div>
-              <button
-                type="button"
-                onClick={onSignOut}
-                className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span>{t.signOut}</span>
-              </button>
             </div>
           </aside>
         </div>
@@ -3325,9 +3348,8 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
                                   <span>Rx Rejected</span>
                                 </span>
                               ) : (
-                                <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-800">
-                                  <FileScan className="h-3 w-3" />
-                                  <span>Prescription Required</span>
+                                <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                                  {med.dosageForm}
                                 </span>
                               )
                             ) : (
@@ -4089,34 +4111,36 @@ export function PatientDashboard({ user, onUserUpdated, onSignOut }: PatientDash
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation Bar */}
+      {/* Mobile Bottom Navigation Bar — strictly single-row (Orders, History & Settings live in slide-over drawer) */}
       <nav
         className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md"
         aria-label="Mobile navigation"
       >
-        <div className="grid grid-cols-6">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`relative flex flex-col items-center justify-center gap-1 py-2 text-[10px] font-medium transition-colors cursor-pointer ${
-                  active ? 'text-[#0D9488]' : 'text-slate-500 hover:text-slate-800'
-                }`}
-              >
-                <Icon className="h-4 w-4" strokeWidth={active ? 2.2 : 1.75} />
-                <span className="truncate max-w-[56px]">{item.shortLabel}</span>
-                {item.id === 'stock' && (lowStockReminders.length > 0 || totalExpiryAlerts > 0) && (
-                  <span className="absolute right-[14%] top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 font-mono text-[9px] font-bold text-white tabular-nums">
-                    {lowStockReminders.length + totalExpiryAlerts}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+        <div className="grid grid-cols-5 whitespace-nowrap">
+          {navItems
+            .filter((item) => item.id !== 'orders' && item.id !== 'settings' && item.id !== 'adherence')
+            .map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`relative flex flex-col items-center justify-center gap-1 py-2 text-[10px] font-medium transition-colors cursor-pointer min-w-0 ${
+                    active ? 'text-[#0D9488]' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" strokeWidth={active ? 2.2 : 1.75} />
+                  <span className="truncate max-w-full px-0.5">{item.shortLabel}</span>
+                  {item.id === 'stock' && (lowStockReminders.length > 0 || totalExpiryAlerts > 0) && (
+                    <span className="absolute right-[12%] top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 font-mono text-[9px] font-bold text-white tabular-nums">
+                      {lowStockReminders.length + totalExpiryAlerts}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
         </div>
       </nav>
 

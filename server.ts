@@ -26,6 +26,7 @@ import {
   users,
 } from './src/db/schema.ts';
 import { SEED_MEDICINES } from './src/db/seedData.ts';
+import { runUserDataOnlyReset } from './server/scripts/reset-users.ts';
 import { getDefaultDosageLimitForMedicine } from './src/lib/safety.ts';
 import { matchMedicines, stripNoiseTokens } from './src/lib/medicineMatcher.ts';
 import {
@@ -73,6 +74,8 @@ import {
   validateUsername,
 } from './src/lib/validation.ts';
 import {
+  SESSION_COOKIE_NAME,
+  extractRequestAuthToken,
   getRevocationSettingKey,
   isTokenRevokedForUser,
   requireAdmin,
@@ -185,6 +188,110 @@ function removeHealthRecordFromDisk(recordId: number): void {
   }
 }
 
+const MEDICINE_IMAGES_DIR = path.resolve(process.cwd(), 'public', 'images', 'medicines');
+const MEDICINE_UPLOADS_DIR = path.join(MEDICINE_IMAGES_DIR, 'uploads');
+const DIST_MED_UPLOADS_DIR = path.resolve(process.cwd(), 'dist', 'images', 'medicines', 'uploads');
+
+function ensureMedicineUploadDirs(): void {
+  if (!fs.existsSync(MEDICINE_UPLOADS_DIR)) {
+    fs.mkdirSync(MEDICINE_UPLOADS_DIR, { recursive: true });
+  }
+}
+
+function isRequestHttps(req: express.Request): boolean {
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0]?.trim().toLowerCase();
+  if (req.secure || fwdProto === 'https') return true;
+  const origin = String(req.headers.origin || '').toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  const host = String(req.get('host') || '').toLowerCase();
+  if (isProduction && !host.startsWith('localhost') && !host.startsWith('127.0.0.1')) return true;
+  return false;
+}
+
+function setSessionCookie(
+  res: express.Response,
+  token: string,
+  req: express.Request,
+  maxAgeSeconds = 60 * 60 * 24 * 7,
+): void {
+  const secure = isRequestHttps(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(res: express.Response, req: express.Request): void {
+  const secure = isRequestHttps(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function saveMedicineImageToDisk(dataUrl: string, labelHint = 'med'): string {
+  const parsed = parseImageDataUrl(dataUrl);
+  if (!parsed) return '';
+  const extMap: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+  };
+  const ext = extMap[parsed.mimeType.toLowerCase()];
+  if (!ext) return '';
+  const buffer = Buffer.from(parsed.base64, 'base64');
+  if (buffer.length === 0 || buffer.length > 2 * 1024 * 1024) return '';
+
+  ensureMedicineUploadDirs();
+  const safeSlug = String(labelHint || 'med')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'med';
+  const hash = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 12);
+  const fileName = `${safeSlug}-${hash}.${ext}`;
+
+  const targetPath = path.resolve(MEDICINE_UPLOADS_DIR, fileName);
+  const safeBase = `${MEDICINE_UPLOADS_DIR}${path.sep}`;
+  if (!targetPath.startsWith(safeBase)) return '';
+
+  fs.writeFileSync(targetPath, buffer);
+
+  // Mirror to dist/ if a production build already exists on disk so both dev and prod serve immediately
+  try {
+    const distRoot = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distRoot)) {
+      if (!fs.existsSync(DIST_MED_UPLOADS_DIR)) {
+        fs.mkdirSync(DIST_MED_UPLOADS_DIR, { recursive: true });
+      }
+      const distTarget = path.resolve(DIST_MED_UPLOADS_DIR, fileName);
+      if (distTarget.startsWith(`${DIST_MED_UPLOADS_DIR}${path.sep}`)) {
+        fs.writeFileSync(distTarget, buffer);
+      }
+    }
+  } catch (mirrorErr) {
+    console.warn('Could not mirror uploaded medicine image to dist/:', mirrorErr instanceof Error ? mirrorErr.message : mirrorErr);
+  }
+
+  return `/images/medicines/uploads/${fileName}?v=${Date.now()}`;
+}
+
 function normalizeAdminPortalPath(raw: string | undefined): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '/mb-portal-access';
@@ -193,11 +300,13 @@ function normalizeAdminPortalPath(raw: string | undefined): string {
   return cleaned.toLowerCase();
 }
 
-const ADMIN_PORTAL_PATH = normalizeAdminPortalPath(process.env['VITE_ADMIN_PORTAL_PATH']);
+const ADMIN_PORTAL_PATH = '/admin';
+const ADMIN_PORTAL_ALIAS = normalizeAdminPortalPath(process.env['VITE_ADMIN_PORTAL_PATH']);
 
 function renderNotFoundHtml(): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex, nofollow"><title>404 Not Found — MediBridge</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;color:#0F172A;padding:24px}.card{max-width:420px;width:100%;background:#fff;border:1px solid #E2E8F0;border-radius:16px;padding:32px;text-align:center;box-shadow:0 4px 20px rgba(15,23,42,.06)}h1{margin:0 0 8px;font-size:48px;color:#0F2F2A}h2{margin:0 0 12px;font-size:18px}p{margin:0 0 24px;font-size:14px;color:#64748B;line-height:1.5}a{display:inline-block;background:#0D9488;color:#fff;text-decoration:none;font-weight:600;font-size:14px;padding:10px 20px;border-radius:10px}</style></head><body><div class="card"><h1>404</h1><h2>Page Not Found</h2><p>The page you requested does not exist or has been moved.</p><a href="/">Return Home</a></div></body></html>`;
 }
+void renderNotFoundHtml;
 
 // Lightweight SSE broadcast hub for live Admin <-> Patient propagation
 type SyncEventType = 'medicine_updated' | 'order_updated' | 'prescription_updated' | 'customer_updated';
@@ -780,10 +889,12 @@ function csvRow(cells: unknown[]): string {
 const VALID_ORDER_STATUSES = ['Pending', 'Confirmed', 'Processing', 'Dispatched', 'Delivered', 'Cancelled'] as const;
 const MAX_MED_IMAGE_BYTES = 1_500_000;
 
-function sanitizeMedicineImageInput(raw: unknown, dosageForm: string): string {
+function sanitizeMedicineImageInput(raw: unknown, dosageForm: string, medicineName = 'med'): string {
   if (typeof raw === 'string' && raw.trim()) {
     const trimmed = raw.trim();
     if (trimmed.startsWith('data:image/') && trimmed.length <= MAX_MED_IMAGE_BYTES && parseImageDataUrl(trimmed)) {
+      const savedUrl = saveMedicineImageToDisk(trimmed, medicineName);
+      if (savedUrl) return savedUrl;
       return trimmed;
     }
     if (isAllowedMedicineImageUrl(trimmed)) {
@@ -1071,15 +1182,29 @@ async function startServer() {
   app.use(sameOriginCsrfGuard);
   app.use(express.json({ limit: '8mb' }));
 
-  // Return genuine HTTP 404 for legacy /admin paths (no redirect to hidden admin portal)
+  // Explicitly serve medicine catalog & uploaded images in both dev and production
+  ensureMedicineUploadDirs();
+  app.use(
+    '/images/medicines',
+    express.static(MEDICINE_IMAGES_DIR, {
+      fallthrough: true,
+      maxAge: isProduction ? '1d' : 0,
+      setHeaders: (res, filePath) => {
+        if (filePath.includes(`${path.sep}uploads${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=3600, must-revalidate');
+        }
+      },
+    }),
+  );
+
+  // Set X-Robots-Tag noindex on admin portal routes (SPA handles auth gate at /admin and alias)
   app.use((req, res, next) => {
     const reqPath = (req.path || '/').replace(/\/+$/, '').toLowerCase() || '/';
-    if (ADMIN_PORTAL_PATH !== '/admin' && (reqPath === '/admin' || reqPath.startsWith('/admin/'))) {
-      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-      res.status(404).type('html').send(renderNotFoundHtml());
-      return;
-    }
-    if (reqPath === ADMIN_PORTAL_PATH || reqPath.startsWith(`${ADMIN_PORTAL_PATH}/`)) {
+    if (
+      reqPath === ADMIN_PORTAL_PATH ||
+      reqPath.startsWith(`${ADMIN_PORTAL_PATH}/`) ||
+      (ADMIN_PORTAL_ALIAS && (reqPath === ADMIN_PORTAL_ALIAS || reqPath.startsWith(`${ADMIN_PORTAL_ALIAS}/`)))
+    ) {
       res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     }
     next();
@@ -1096,9 +1221,8 @@ async function startServer() {
   // Real-time Server-Sent Events stream for Admin <-> Patient updates
   app.get('/api/events', async (req, res) => {
     const qToken = typeof req.query['token'] === 'string' ? req.query['token'].trim() : '';
-    const authHeader = req.headers.authorization;
-    const hToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const rawToken = qToken || hToken;
+    const headerOrCookieToken = extractRequestAuthToken(req) || '';
+    const rawToken = qToken || headerOrCookieToken;
     const session = rawToken ? verifySessionToken(rawToken) : null;
     if (!session) {
       res.status(401).json({ error: 'Unauthorized: Valid session token required for event stream.' });
@@ -1368,6 +1492,8 @@ async function startServer() {
       });
 
       const fullUser = await fetchFullUser(newUser.id);
+      setSessionCookie(res, token, req);
+      emitSyncEvent('customer_updated', { entityId: newUser.id, patientId: newUser.id, status: 'REGISTERED' });
       logAuthEvent('auth.register_success', { userId: newUser.id, ip: getClientIp(req) });
       res.status(201).json({
         token,
@@ -1559,6 +1685,7 @@ async function startServer() {
         ip,
       });
       const fullUser = await fetchFullUser(userRow.id);
+      setSessionCookie(res, token, req, rememberMe ? 60 * 60 * 24 * 7 : 60 * 60 * 24);
       res.json({ token, refreshToken: refresh.token, user: fullUser });
     } catch (error) {
       logAuthEvent('auth.login_error', {
@@ -1643,6 +1770,7 @@ async function startServer() {
         portal,
       });
 
+      setSessionCookie(res, nextAccess, req);
       res.json({ token: nextAccess, refreshToken: nextRefresh.token });
     } catch (error) {
       console.error('Token refresh failed:', error instanceof Error ? error.message : error);
@@ -1650,15 +1778,21 @@ async function startServer() {
     }
   });
 
-  // Server-side logout: revokes all active access & refresh tokens for the signed-in user
-  app.post('/api/auth/logout', requireAuth, async (req: AuthRequest, res) => {
+  // Server-side logout: revokes all active access & refresh tokens for the signed-in user and clears HttpOnly cookie
+  app.post('/api/auth/logout', async (req: AuthRequest, res) => {
     try {
-      if (req.auth?.userId) {
-        await revokeUserSessions(db, req.auth.userId);
-        logAuthEvent('auth.logout', { userId: req.auth.userId, ip: getClientIp(req) });
+      const token = extractRequestAuthToken(req);
+      if (token && token.startsWith('mb.')) {
+        const payload = verifySessionToken(token);
+        if (payload?.userId) {
+          await revokeUserSessions(db, payload.userId);
+          logAuthEvent('auth.logout', { userId: payload.userId, ip: getClientIp(req) });
+        }
       }
+      clearSessionCookie(res, req);
       res.json({ ok: true });
     } catch (error) {
+      clearSessionCookie(res, req);
       console.error('Logout revocation failed:', error instanceof Error ? error.message : error);
       res.status(500).json({ error: 'Unable to complete sign out.' });
     }
@@ -2560,6 +2694,7 @@ async function startServer() {
       }
 
       const fullUser = await fetchFullUser(userId);
+      emitSyncEvent('customer_updated', { entityId: userId, patientId: userId, status: 'PROFILE_UPDATED' });
       res.json({ user: fullUser });
     } catch (error) {
       if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
@@ -3030,13 +3165,20 @@ async function startServer() {
         body.maxDailyDoses !== undefined && body.maxDailyDoses !== '' && body.maxDailyDoses !== null && Number.isFinite(rawMaxDoses)
           ? Math.max(1, Math.min(50, Math.floor(rawMaxDoses)))
           : null;
-      const doseCount = Math.max(1, Math.min(20, Math.floor(Number(body.doseCount) || 1)));
-      const totalQuantity = Math.max(1, Math.min(1000, Math.floor(Number(body.totalQuantity) || 30)));
+      const rawDoseCount = Number(body.doseCount);
+      const doseCount = Number.isFinite(rawDoseCount) ? Math.max(1, Math.min(20, Math.floor(rawDoseCount) || 1)) : 1;
+      const rawTotalQty = Number(body.totalQuantity);
+      const totalQuantity = Number.isFinite(rawTotalQty) ? Math.max(1, Math.min(1000, Math.floor(rawTotalQty) || 30)) : 30;
+      const rawCurrentStock = Number(body.currentStock);
       const currentStock =
-        body.currentStock !== undefined
-          ? Math.max(0, Math.min(1000, Math.floor(Number(body.currentStock))))
+        body.currentStock !== undefined && body.currentStock !== null && body.currentStock !== '' && Number.isFinite(rawCurrentStock)
+          ? Math.max(0, Math.min(1000, Math.floor(rawCurrentStock)))
           : totalQuantity;
-      const lowStockThreshold = Math.max(0, Math.min(200, Math.floor(Number(body.lowStockThreshold) ?? 5)));
+      const rawThreshold = Number(body.lowStockThreshold);
+      const lowStockThreshold =
+        body.lowStockThreshold !== undefined && body.lowStockThreshold !== null && body.lowStockThreshold !== '' && Number.isFinite(rawThreshold)
+          ? Math.max(0, Math.min(200, Math.floor(rawThreshold)))
+          : 5;
       const medicineId = body.medicineId ? Number(body.medicineId) : null;
       const prescriptionId = body.prescriptionId ? Number(body.prescriptionId) : null;
       let isRxRequired = Boolean(body.isRxRequired);
@@ -3063,41 +3205,17 @@ async function startServer() {
         }
       }
 
-      // Mandatory Prescription Gate enforced server-side for Rx medicines (strictly APPROVED / Verified only)
-      if (isRxRequired) {
-        if (!prescriptionId) {
-          res.status(403).json({
-            error: 'A verified prescription is required before scheduling this Rx medicine.',
-          });
-          return;
-        }
-        const [rx] = await db
-          .select()
-          .from(prescriptions)
-          .where(and(eq(prescriptions.id, prescriptionId), eq(prescriptions.patientId, patientId)))
-          .limit(1);
-
-        if (!rx) {
-          res.status(403).json({
-            error: 'Selected prescription was not found on your account.',
-          });
-          return;
-        }
-        if (rx.status !== 'APPROVED') {
-          res.status(403).json({
-            error:
-              rx.status === 'PENDING'
-                ? 'This prescription is still pending verification. Verify it before scheduling this Rx medicine.'
-                : 'This prescription was rejected. Please upload a clear, valid prescription.',
-          });
-          return;
-        }
-        if (!rxMatchesMedicine(rx, { medicineId, medicineName })) {
-          res.status(403).json({
-            error: 'The selected prescription does not match this Rx medicine.',
-          });
-          return;
-        }
+      // Prescription attachment is optional for scheduling OTC and Rx medicines
+      let linkedRxId: number | null = null;
+      if (prescriptionId && Number.isInteger(prescriptionId)) {
+        const [ownedRx] = await withDbRetry(() =>
+          db
+            .select({ id: prescriptions.id })
+            .from(prescriptions)
+            .where(and(eq(prescriptions.id, prescriptionId), eq(prescriptions.patientId, patientId)))
+            .limit(1),
+        );
+        if (ownedRx) linkedRxId = ownedRx.id;
       }
 
       const [inserted] = await db
@@ -3105,7 +3223,7 @@ async function startServer() {
         .values({
           patientId,
           medicineId,
-          prescriptionId,
+          prescriptionId: linkedRxId,
           medicineName,
           dosage,
           dosageForm,
@@ -3136,6 +3254,7 @@ async function startServer() {
         reason: 'INITIAL_STOCK',
       });
 
+      emitSyncEvent('customer_updated', { entityId: inserted.id, patientId, status: 'REMINDER_CREATED' });
       res.status(201).json({ reminder: inserted });
     } catch (error) {
       console.error('Failed to create reminder:', error);
@@ -3227,7 +3346,7 @@ async function startServer() {
       if (isAllowedMedicineImageUrl(body.imageUrl)) {
         updates.imageUrl = resolveMedicineImage(body.imageUrl, updates.dosageForm ?? existing.dosageForm);
       }
-      if (body.lowStockThreshold !== undefined) {
+      if (body.lowStockThreshold !== undefined && Number.isFinite(Number(body.lowStockThreshold))) {
         updates.lowStockThreshold = Math.max(0, Math.min(200, Math.floor(Number(body.lowStockThreshold))));
       }
       if (body.active !== undefined) {
@@ -3268,6 +3387,7 @@ async function startServer() {
         });
       }
 
+      emitSyncEvent('customer_updated', { entityId: reminderId, patientId, status: 'REMINDER_UPDATED' });
       res.json({ reminder: updated });
     } catch (error) {
       console.error('Failed to update reminder:', error);
@@ -3294,6 +3414,7 @@ async function startServer() {
         return;
       }
 
+      emitSyncEvent('customer_updated', { entityId: reminderId, patientId, status: 'REMINDER_DELETED' });
       res.json({ deleted: true });
     } catch (error) {
       console.error('Failed to delete reminder:', error);
@@ -3421,6 +3542,7 @@ async function startServer() {
         });
       }
 
+      emitSyncEvent('customer_updated', { entityId: reminderId, patientId, status: `DOSE_${status}` });
       res.json({
         doseLog: { ...logRow, medicineName: reminder.medicineName },
         reminder: updatedReminder,
@@ -4137,6 +4259,7 @@ async function startServer() {
         res.status(404).json({ error: 'Order log not found.' });
         return;
       }
+      emitSyncEvent('order_updated', { entityId: id, patientId, status: 'LOG_REMOVED' });
       res.json({ deleted: true, id });
     } catch (error) {
       console.error('Failed to delete order log:', error);
@@ -4413,13 +4536,38 @@ async function startServer() {
 
   // ==================== ADMIN MODULE (RBAC PROTECTED) ====================
 
+  const ADMIN_SETUP_TOKEN_SETTING_KEY = 'admin_setup_token_hash';
+
+  async function getStoredAdminSetupTokenHash(): Promise<string | null> {
+    const [row] = await withDbRetry(() =>
+      db
+        .select({ value: systemSettings.value })
+        .from(systemSettings)
+        .where(eq(systemSettings.key, ADMIN_SETUP_TOKEN_SETTING_KEY))
+        .limit(1),
+    );
+    return row?.value?.trim() || null;
+  }
+
+  async function isValidAdminSetupToken(providedToken: string): Promise<boolean> {
+    const candidate = providedToken.trim();
+    if (!candidate) return false;
+    const envToken = process.env['ADMIN_SETUP_TOKEN']?.trim();
+    if (envToken && timingSafeCompareText(candidate, envToken)) return true;
+    const storedHash = await getStoredAdminSetupTokenHash();
+    if (storedHash && verifySecret(candidate, storedHash)) return true;
+    return false;
+  }
+
   // Public admin boot status (tells login UI whether first-run setup claim is open)
   app.get('/api/admin/status', async (_req, res) => {
     try {
       await ensureSeeded();
       const adminCount = await countAdminUsers();
       const envConfigured = isAdminEnvConfigured();
-      const setupTokenConfigured = Boolean(process.env['ADMIN_SETUP_TOKEN']?.trim());
+      const envTokenConfigured = Boolean(process.env['ADMIN_SETUP_TOKEN']?.trim());
+      const dbTokenConfigured = Boolean(await getStoredAdminSetupTokenHash());
+      const setupTokenConfigured = envTokenConfigured || dbTokenConfigured;
       res.json({
         envConfigured,
         hasAdminAccount: adminCount > 0,
@@ -4437,22 +4585,23 @@ async function startServer() {
   app.post('/api/admin/setup', async (req, res) => {
     try {
       await ensureSeeded();
-      const configuredSetupToken = process.env['ADMIN_SETUP_TOKEN']?.trim();
       const providedSetupToken = typeof req.body?.setupToken === 'string' ? req.body.setupToken.trim() : '';
-      const validInviteToken = Boolean(
-        configuredSetupToken && providedSetupToken && timingSafeCompareText(providedSetupToken, configuredSetupToken),
-      );
       const existingAdmins = await countAdminUsers();
+      const isFreshFirstRun = !isAdminEnvConfigured() && existingAdmins === 0;
+      const validInviteToken = await isValidAdminSetupToken(providedSetupToken);
 
-      if (!validInviteToken) {
-        if (isAdminEnvConfigured()) {
+      if (!isFreshFirstRun && !validInviteToken) {
+        if (isAdminEnvConfigured() || Boolean(process.env['ADMIN_SETUP_TOKEN']?.trim()) || Boolean(await getStoredAdminSetupTokenHash())) {
           res.status(403).json({ error: 'Valid setup token required to register a new administrator account.' });
           return;
         }
-        if (existingAdmins > 0) {
-          res.status(409).json({ error: 'An administrator account already exists. Please use Admin Sign In.' });
-          return;
-        }
+        res.status(409).json({ error: 'An administrator account already exists. Please use Admin Sign In.' });
+        return;
+      }
+
+      if (isFreshFirstRun && providedSetupToken && providedSetupToken.length < 6) {
+        res.status(400).json({ error: 'Admin setup token must be at least 6 characters long.', field: 'setupToken' });
+        return;
       }
 
       const name = typeof req.body?.name === 'string' && req.body.name.trim().length >= 2 ? req.body.name.trim() : 'MediBridge Admin';
@@ -4521,6 +4670,20 @@ async function startServer() {
         if (inserted.passwordHash) {
           await tx.insert(passwordHistory).values({ userId: inserted.id, passwordHash: inserted.passwordHash });
         }
+        if (isFreshFirstRun && providedSetupToken) {
+          const tokenHash = hashSecret(providedSetupToken);
+          await tx
+            .insert(systemSettings)
+            .values({
+              key: ADMIN_SETUP_TOKEN_SETTING_KEY,
+              value: tokenHash,
+              updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+              target: systemSettings.key,
+              set: { value: tokenHash, updatedAt: new Date() },
+            });
+        }
         return inserted;
       });
 
@@ -4547,6 +4710,7 @@ async function startServer() {
         portal: 'admin',
       });
       const fullUser = await fetchFullUser(created.id);
+      setSessionCookie(res, token, req);
       res.status(201).json({ token, refreshToken: refresh.token, user: fullUser });
     } catch (error) {
       if (error instanceof Error && error.message === 'ADMIN_ALREADY_EXISTS') {
@@ -4657,6 +4821,7 @@ async function startServer() {
           'Signed in via server-configured admin password',
         );
         const fullUser = await fetchFullUser(adminRow.id);
+        setSessionCookie(res, token, req);
         res.json({ token, refreshToken: refresh.token, user: fullUser });
         return;
       }
@@ -4730,6 +4895,7 @@ async function startServer() {
         'Signed in via password verification',
       );
       const fullUser = await fetchFullUser(candidate.id);
+      setSessionCookie(res, token, req);
       res.json({ token, refreshToken: refresh.token, user: fullUser });
     } catch (error) {
       logAuthEvent('auth.admin_login_error', {
@@ -5209,6 +5375,7 @@ async function startServer() {
       );
 
       const fullUser = await fetchFullUser(userId);
+      emitSyncEvent('customer_updated', { entityId: userId, patientId: userId, status: 'ADMIN_PROFILE_UPDATED' });
       res.json({ user: fullUser });
     } catch (error) {
       console.error('Admin profile update failed:', error);
@@ -5290,7 +5457,7 @@ async function startServer() {
           : [category.toLowerCase()];
 
       const limits = getDefaultDosageLimitForMedicine(name, strength, dosageForm);
-      const imageUrl = sanitizeMedicineImageInput(b.imageUrl, dosageForm);
+      const imageUrl = sanitizeMedicineImageInput(b.imageUrl, dosageForm, name);
 
       const [inserted] = await db
         .insert(medicines)
@@ -5366,7 +5533,13 @@ async function startServer() {
       }
       if (b.expiryDate === null || b.expiryDate === '') updates.expiryDate = null;
       else if (isValidDateISO(b.expiryDate)) updates.expiryDate = b.expiryDate;
-      if (b.imageUrl !== undefined) updates.imageUrl = sanitizeMedicineImageInput(b.imageUrl, updates.dosageForm ?? existing.dosageForm);
+      if (b.imageUrl !== undefined) {
+        updates.imageUrl = sanitizeMedicineImageInput(
+          b.imageUrl,
+          updates.dosageForm ?? existing.dosageForm,
+          updates.name ?? existing.name,
+        );
+      }
 
       if (Object.keys(updates).length === 0) {
         res.json({ medicine: existing });
@@ -5668,7 +5841,6 @@ async function startServer() {
         return {
           ...u,
           totalOrders: uOrders.length,
-          totalSpent: uOrders.filter((o) => o.status !== 'Cancelled').reduce((s, o) => s + o.totalAmount, 0),
           prescriptionCount: uRx.length,
           orderHistory: uOrders.slice(0, 10),
         };
@@ -5750,8 +5922,6 @@ async function startServer() {
             customerEmail: users.email,
             medicineName: orders.medicineName,
             quantity: orders.quantity,
-            unitPrice: orders.unitPrice,
-            totalAmount: orders.totalAmount,
             status: orders.status,
             pharmacyPartner: orders.pharmacyPartner,
             createdAt: orders.createdAt,
@@ -5765,9 +5935,9 @@ async function startServer() {
           return;
         }
         const lines = [
-          csvRow(['Order ID', 'Customer', 'Email', 'Medicine', 'Quantity', 'Unit Price (INR)', 'Total (INR)', 'Status', 'Partner', 'Date']),
+          csvRow(['Order ID', 'Customer', 'Email', 'Medicine', 'Quantity', 'Status', 'Partner', 'Date']),
           ...rows.map((r) =>
-            csvRow([r.orderCode, r.customerName, r.customerEmail, r.medicineName, r.quantity, r.unitPrice, r.totalAmount, r.status, r.pharmacyPartner, new Date(r.createdAt).toISOString()]),
+            csvRow([r.orderCode, r.customerName, r.customerEmail, r.medicineName, r.quantity, r.status, r.pharmacyPartner, new Date(r.createdAt).toISOString()]),
           ),
         ];
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -5824,6 +5994,31 @@ async function startServer() {
     } catch (error) {
       console.error('Admin export failed:', error);
       res.status(500).json({ error: 'Unable to export report.' });
+    }
+  });
+
+  // Explicit admin-only endpoint to reset patient/user data while preserving admin accounts & medicine catalog
+  app.post('/api/admin/reset-user-data', ...adminGuard, async (req: AuthRequest, res) => {
+    try {
+      if (String(req.body?.confirm ?? '') !== 'RESET_USER_DATA') {
+        res.status(400).json({
+          error: 'Explicit confirmation required. Pass { "confirm": "RESET_USER_DATA" }.',
+        });
+        return;
+      }
+      const summary = await runUserDataOnlyReset();
+      await logAdminAction(
+        req.auth,
+        'RESET_USER_DATA',
+        'system',
+        'users',
+        `Cleared non-admin user data; preserved ${summary.preserved.adminUsers} admin(s) and ${summary.preserved.medicines} medicine(s)`,
+      );
+      emitSyncEvent('customer_updated', { entityId: 'reset-user-data' });
+      res.json({ ok: true, summary });
+    } catch (error) {
+      console.error('Admin user-only reset failed:', error);
+      res.status(500).json({ error: 'Unable to reset user data.' });
     }
   });
 

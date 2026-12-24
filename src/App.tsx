@@ -22,6 +22,7 @@ import { PatientDashboard } from './components/PatientDashboard.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { NotFoundPage } from './components/NotFoundPage.tsx';
 import { isAdminPortalPath, isBlockedLegacyAdminPath } from './lib/adminRoute.ts';
+import { Shield, ArrowLeft } from 'lucide-react';
 
 function useRobotsMeta(noindex: boolean) {
   useEffect(() => {
@@ -151,6 +152,11 @@ export default function App() {
   useEffect(() => {
     const portalHeader = { 'X-Auth-Portal': onAdminRoute ? 'admin' : 'patient' };
     const token = getSessionToken();
+    const isTransientStatus = (err: unknown): boolean => {
+      const status = err && typeof err === 'object' && 'status' in err ? Number((err as { status?: number }).status) : 0;
+      return status === 503 || status === 502 || status === 504;
+    };
+
     if (token) {
       apiFetch<{ needsOnboarding: boolean; user: AppUser | null }>('/api/auth/me', {
         headers: portalHeader,
@@ -158,14 +164,9 @@ export default function App() {
         .then(async (res) => {
           if (res.user) {
             if (!onAdminRoute && res.user.role === 'ADMIN') {
-              setSessionToken(null);
-              await clearClientAuthState();
-              setUser(null);
-              setVerificationNotice({ ok: false, message: 'Please use the correct portal for this account.' });
+              setUser(res.user);
             } else if (onAdminRoute && res.user.role !== 'ADMIN') {
-              setSessionToken(null);
-              await clearClientAuthState();
-              setUser(null);
+              setUser(res.user);
             } else {
               applyUser(res.user);
             }
@@ -177,19 +178,48 @@ export default function App() {
           }
         })
         .catch(async (err) => {
+          if (isTransientStatus(err)) {
+            setVerificationNotice({ ok: false, message: 'Connection interrupted. Retrying shortly…' });
+            return;
+          }
+          const code = err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : undefined;
+          if (code === 'PORTAL_MISMATCH') {
+            setVerificationNotice({ ok: false, message: 'Please sign in with an authorized account for this portal.' });
+            return;
+          }
           setSessionToken(null);
           await clearClientAuthState();
           setUser(null);
           setOnboarding(null);
-          if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'PORTAL_MISMATCH') {
-            setVerificationNotice({ ok: false, message: 'Please use the correct portal for this account.' });
-          }
         })
         .finally(() => setBooting(false));
       return;
     }
 
+    // Attempt safe HttpOnly cookie session restoration first before falling back to Firebase Auth
     let cancelled = false;
+    let cookieRestoreDone = false;
+    apiFetch<{ needsOnboarding: boolean; user: AppUser | null }>('/api/auth/me', {
+      headers: portalHeader,
+    }, { requireAuth: false })
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.user) {
+          cookieRestoreDone = true;
+          applyUser(res.user);
+          setOnboarding(null);
+          setBooting(false);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (isTransientStatus(err)) {
+          cookieRestoreDone = true;
+          setVerificationNotice({ ok: false, message: 'Database connection temporarily unavailable. Please retry in a moment.' });
+          setBooting(false);
+        }
+      });
+
     void consumeGoogleRedirectResult()
       .then(async (redirectUser) => {
         if (!redirectUser || cancelled) return;
@@ -231,7 +261,7 @@ export default function App() {
       });
 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
-      if (getSessionToken()) {
+      if (getSessionToken() || cookieRestoreDone) {
         setBooting(false);
         return;
       }
@@ -239,8 +269,6 @@ export default function App() {
         if (hasActiveClientUserMarker()) {
           clearActiveClientUserMarker();
         }
-        setUser(null);
-        setOnboarding(null);
         setBooting(false);
         return;
       }
@@ -312,16 +340,14 @@ export default function App() {
   }, [applyUser, onAdminRoute]);
 
   const handleSignOut = async () => {
-    const activeToken = getSessionToken();
-    if (activeToken) {
-      try {
-        await apiFetch('/api/auth/logout', { method: 'POST' });
-      } catch {
-        // Proceed with local sign-out even if offline
-      }
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' }, { requireAuth: false });
+    } catch {
+      // Proceed with local sign-out even if offline
     }
     setSessionToken(null);
     clearActiveClientUserMarker();
+    await clearClientAuthState();
     setUser(null);
     setOnboarding(null);
     try {
@@ -329,7 +355,18 @@ export default function App() {
     } catch {
       // Ignore if not signed in via Firebase
     }
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.replaceState({}, '', '/');
+      setPathname('/');
+    }
   };
+
+  const navigateTo = useCallback((nextPath: string) => {
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+      setPathname(nextPath);
+    }
+  }, []);
 
   const langValue = useMemo(
     () => ({
@@ -362,7 +399,37 @@ export default function App() {
         user?.role === 'ADMIN' ? (
           <AdminDashboard user={user} onUserUpdated={applyUser} onSignOut={handleSignOut} />
         ) : user ? (
-          <NotFoundPage />
+          <div className="min-h-screen w-full bg-[#F8FAFC] flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-7 text-center shadow-xl space-y-4">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-700 ring-1 ring-amber-200">
+                <Shield className="h-6 w-6" />
+              </div>
+              <div>
+                <h1 className="font-display text-lg font-bold text-[#0F172A]">Administrator Access Required (403)</h1>
+                <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
+                  You are currently signed in as <strong>{user.email}</strong> ({user.role}). Sign in with a verified administrator account to open the Admin Portal.
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => navigateTo('/')}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>Return to Patient Portal</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0D9488] px-4 py-2.5 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                  <span>Switch to Admin Login</span>
+                </button>
+              </div>
+            </div>
+          </div>
         ) : (
           <AuthPortal
             portalMode="admin"
@@ -373,6 +440,11 @@ export default function App() {
             onAuthenticated={(authedUser) => {
               setOnboarding(null);
               applyUser(authedUser);
+              if (authedUser.role === 'ADMIN') {
+                navigateTo('/admin');
+              } else {
+                navigateTo('/');
+              }
             }}
             onNeedsOnboarding={(fbInfo) => {
               setOnboarding({ firebaseUser: fbInfo });
@@ -398,33 +470,18 @@ export default function App() {
           onAuthenticated={(authedUser) => {
             setOnboarding(null);
             applyUser(authedUser);
+            if (authedUser.role === 'ADMIN') {
+              navigateTo('/admin');
+            } else {
+              navigateTo('/');
+            }
           }}
           onNeedsOnboarding={(fbInfo) => {
             setOnboarding({ firebaseUser: fbInfo });
           }}
         />
       ) : user.role === 'ADMIN' ? (
-        <AuthPortal
-          portalMode="patient"
-          initialResetToken={resetToken}
-          onResetTokenConsumed={() => setResetToken(null)}
-          verificationNotice={{ ok: false, message: 'Please use the correct portal for this account.' }}
-          onDismissVerificationNotice={() => {
-            setVerificationNotice(null);
-            void handleSignOut();
-          }}
-          onAuthenticated={(authedUser) => {
-            if (authedUser.role === 'ADMIN') {
-              void handleSignOut();
-              return;
-            }
-            setOnboarding(null);
-            applyUser(authedUser);
-          }}
-          onNeedsOnboarding={(fbInfo) => {
-            setOnboarding({ firebaseUser: fbInfo });
-          }}
-        />
+        <AdminDashboard user={user} onUserUpdated={applyUser} onSignOut={handleSignOut} />
       ) : (
         <>
           {verificationNotice && (

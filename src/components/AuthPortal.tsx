@@ -101,9 +101,13 @@ export function AuthPortal({
   onDismissVerificationNotice,
 }: AuthPortalProps) {
   const { language, t, setLanguage } = useLanguage();
-  const portal = portalMode;
+  const [portal, setPortal] = useState<'patient' | 'admin'>(portalMode);
   const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [heroImgError, setHeroImgError] = useState(false);
+
+  useEffect(() => {
+    setPortal(portalMode);
+  }, [portalMode]);
 
   const initialQuoteIdx = useMemo(() => getInitialDailyQuoteIndex(), []);
   const [quoteIdx, setQuoteIdx] = useState<number>(initialQuoteIdx);
@@ -651,12 +655,54 @@ export function AuthPortal({
 
           <div className="order-1 lg:order-2 lg:col-span-7 flex justify-center lg:justify-start lg:pl-4 xl:pl-8">
             <div className="w-full max-w-[460px] rounded-2xl border border-white/45 bg-[#0A343D]/72 backdrop-blur-xl px-6 py-6 sm:px-8 sm:py-7 shadow-[0_24px_70px_rgba(2,18,22,0.55),inset_0_1px_0_rgba(255,255,255,0.28)]">
-              {/* Public patient login shows no Admin entry point; isolated admin route locks to admin mode */}
+              {/* Segmented Portal Toggle: Patient Portal vs Admin Login */}
+              <div
+                className="mb-4 grid grid-cols-2 gap-1 rounded-xl bg-black/25 p-1 border border-white/20"
+                role="tablist"
+                aria-label="Portal selection"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={portal === 'patient'}
+                  onClick={() => {
+                    setPortal('patient');
+                    setError(null);
+                    setAdminRegisterMode(false);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 px-3 text-xs font-semibold transition-all cursor-pointer ${
+                    portal === 'patient'
+                      ? 'bg-[#0D9488] text-white shadow-sm'
+                      : 'text-teal-100/80 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <User className="h-3.5 w-3.5" />
+                  <span>Patient Portal</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={portal === 'admin'}
+                  onClick={() => {
+                    setPortal('admin');
+                    setError(null);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 px-3 text-xs font-semibold transition-all cursor-pointer ${
+                    portal === 'admin'
+                      ? 'bg-[#0D9488] text-white shadow-sm'
+                      : 'text-teal-100/80 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                  <span>Admin Login</span>
+                </button>
+              </div>
+
               {portal === 'admin' && (
                 <div className="mb-4 flex items-center justify-between gap-2 rounded-xl bg-black/25 px-3 py-2 border border-white/20 text-xs text-teal-100">
                   <span className="inline-flex items-center gap-1.5 font-semibold">
-                    <Shield className="h-3.5 w-3.5 text-teal-300" />
-                    <span>Isolated Administrator Portal</span>
+                    <ShieldCheck className="h-3.5 w-3.5 text-teal-300" />
+                    <span>Server-Verified Admin Gate</span>
                   </span>
                   {adminStatus?.canInviteSetup && !adminStatus.needsSetup && (
                     <button
@@ -727,16 +773,21 @@ export function AuthPortal({
                     <form onSubmit={handleAdminSubmit} noValidate className="space-y-3.5" autoComplete="on">
                       {(adminStatus.needsSetup || adminRegisterMode) && (
                         <>
-                          {adminStatus.setupTokenRequired && (
+                          {(adminStatus.needsSetup || adminStatus.setupTokenRequired) && (
                             <div className="relative">
                               <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-white/80" />
                               <input
                                 id="admin-setup-token"
                                 name="setupToken"
                                 type="password"
+                                autoComplete="off"
                                 value={adminSetupToken}
                                 onChange={(e) => setAdminSetupToken(e.target.value)}
-                                placeholder="Admin Invite / Setup Token"
+                                placeholder={
+                                  adminStatus.needsSetup
+                                    ? 'Create Admin Setup Token (optional, min 6 chars)'
+                                    : 'Admin Invite / Setup Token'
+                                }
                                 className="w-full rounded-lg bg-white/18 pl-10 pr-4 py-2.5 text-sm text-white placeholder:text-white/75 border border-white/40 focus:border-teal-200 focus:bg-white/25 focus:outline-none"
                               />
                             </div>
@@ -777,12 +828,12 @@ export function AuthPortal({
                         <input
                           id="admin-email"
                           name="email"
-                          type="text"
+                          type="email"
                           required={Boolean(adminStatus.needsSetup)}
-                          autoComplete="username"
+                          autoComplete="email"
                           value={adminEmail}
                           onChange={(e) => setAdminEmail(e.target.value)}
-                          placeholder={adminStatus.needsSetup ? 'Admin Email (e.g. admin@medibridge.org)' : 'Admin Email or Username (optional)'}
+                          placeholder={adminStatus.needsSetup ? 'Admin Email (e.g. admin@medibridge.org)' : 'Admin Email or Username'}
                           className="w-full rounded-lg bg-white/20 pl-11 pr-4 py-3 text-sm font-medium text-white placeholder:text-white/75 border border-white/45 focus:border-teal-200 focus:bg-white/28 focus:outline-none"
                         />
                       </div>

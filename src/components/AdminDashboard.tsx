@@ -145,13 +145,11 @@ interface AdminCustomerRow {
   age: number | null;
   bloodGroup: string | null;
   totalOrders: number;
-  totalSpent: number;
   prescriptionCount: number;
   orderHistory: Array<{
     id: number;
     orderCode: string;
     medicineName: string;
-    totalAmount: number;
     status: string;
     createdAt: string;
   }>;
@@ -354,7 +352,7 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
   const [selectedCustomer, setSelectedCustomer] = useState<AdminCustomerRow | null>(null);
 
   // Analytics view mode & Print PDF preview modal
-  const [salesRange, setSalesRange] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [activityRange, setActivityRange] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [printPreviewOpen, setPrintPreviewOpen] = useState(false);
 
   const showToast = useCallback((msg: string) => {
@@ -394,21 +392,56 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
   }, [loadAllData]);
 
   useEffect(() => {
-    const token = getSessionToken();
-    if (!token || typeof EventSource === 'undefined') return;
-    const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
     const handleSync = () => {
       void loadAllData(true);
     };
-    es.addEventListener('sync', handleSync);
-    es.addEventListener('order_updated', handleSync);
-    es.addEventListener('prescription_updated', handleSync);
-    es.addEventListener('medicine_updated', handleSync);
-    es.onerror = () => {
-      // Browser auto-reconnects SSE; keep quiet.
+    const handleFocus = () => {
+      void loadAllData(true);
     };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadAllData(true);
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    const token = getSessionToken();
+    let es: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      const sseUrl = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+      es = new EventSource(sseUrl, { withCredentials: true });
+      es.onmessage = (evt) => {
+        try {
+          const parsed = JSON.parse(evt.data) as { type?: string };
+          if (
+            parsed.type === 'order_updated' ||
+            parsed.type === 'prescription_updated' ||
+            parsed.type === 'medicine_updated' ||
+            parsed.type === 'customer_updated'
+          ) {
+            handleSync();
+          }
+        } catch {
+          // Ignore keep-alive comments
+        }
+      };
+      es.onerror = () => {
+        // Browser auto-reconnects SSE; keep quiet.
+      };
+    }
+
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadAllData(true);
+      }
+    }, 15_000);
+
     return () => {
-      es.close();
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(pollTimer);
+      es?.close();
     };
   }, [loadAllData]);
 
@@ -611,6 +644,7 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
     try {
       const token = getSessionToken();
       const res = await fetch(`/api/admin/reports/export?type=${type}&format=csv`, {
+        credentials: 'include',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (!res.ok) throw new Error('Export failed.');
@@ -739,28 +773,63 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
   ];
 
   const activeCustomerPoints =
-    salesRange === 'daily'
+    activityRange === 'daily'
       ? overview?.charts.dailyCustomers ?? []
-      : salesRange === 'weekly'
+      : activityRange === 'weekly'
         ? overview?.charts.weeklyCustomers ?? []
         : overview?.charts.monthlyCustomers ?? [];
 
+  const adminInitials = (user.name || 'A')
+    .trim()
+    .split(/\s+/)
+    .map((p) => p[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+
   const renderSidebar = () => (
     <div className="flex h-full flex-col bg-[#0F172A] text-slate-100">
-      <div className="flex items-center justify-between px-5 py-5 border-b border-slate-800">
-        <BrandLogo sizeClass="h-9 w-9" showWordmark onDark wordmarkClassName="text-base" />
-        <button
-          type="button"
-          onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden p-1.5 text-slate-400 hover:text-white cursor-pointer"
-        >
-          <X className="h-5 w-5" />
-        </button>
+      {/* Top Sidebar Header: Brand Logo + Admin Profile Summary */}
+      <div className="px-4 pt-5 pb-4 border-b border-slate-800 space-y-3.5">
+        <div className="flex items-center justify-between px-1">
+          <BrandLogo sizeClass="h-9 w-9" showWordmark onDark wordmarkClassName="text-base" />
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            className="lg:hidden p-1.5 text-slate-400 hover:text-white cursor-pointer"
+            aria-label="Close admin menu"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+        <div className="rounded-xl bg-slate-800/80 border border-slate-700/70 p-2.5 space-y-2">
+          <button
+            type="button"
+            onClick={() => {
+              setTab('profile');
+              setMobileMenuOpen(false);
+            }}
+            className="w-full flex items-center gap-2.5 text-left cursor-pointer"
+          >
+            <div className="h-9 w-9 shrink-0 rounded-full bg-[#0D9488]/25 border border-teal-400/40 flex items-center justify-center text-teal-200 text-xs font-bold">
+              {adminInitials}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-white truncate">{user.name}</p>
+              <p className="text-[10px] font-medium text-teal-300 truncate">Administrator</p>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900/60 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-700/70 cursor-pointer"
+          >
+            <LogOut className="h-3 w-3" />
+            <span>Sign Out</span>
+          </button>
+        </div>
       </div>
-      <div className="px-4 py-3 text-[11px] font-semibold uppercase tracking-wider text-teal-400">
-        Admin Console
-      </div>
-      <nav className="flex-1 px-3 space-y-1 overflow-y-auto">
+      <nav className="flex-1 px-3 py-3 space-y-1 overflow-y-auto">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -795,20 +864,6 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
           );
         })}
       </nav>
-      <div className="p-4 border-t border-slate-800">
-        <div className="rounded-xl bg-slate-800/70 p-3 mb-3">
-          <p className="text-xs font-semibold text-white truncate">{user.name}</p>
-          <p className="text-[11px] text-slate-400 truncate">{user.email}</p>
-        </div>
-        <button
-          type="button"
-          onClick={onSignOut}
-          className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 cursor-pointer"
-        >
-          <LogOut className="h-3.5 w-3.5" />
-          <span>Sign Out</span>
-        </button>
-      </div>
     </div>
   );
 
@@ -1255,7 +1310,7 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
                         <th className="py-3 px-4 font-semibold">Order ID</th>
                         <th className="py-3 px-3 font-semibold">Customer</th>
                         <th className="py-3 px-3 font-semibold">Medicine</th>
-                        <th className="py-3 px-3 font-semibold">Total</th>
+                        <th className="py-3 px-3 font-semibold">Partner</th>
                         <th className="py-3 px-3 font-semibold">Date</th>
                         <th className="py-3 px-4 font-semibold">Status</th>
                       </tr>
@@ -1276,7 +1331,7 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
                               <p className="text-[11px] text-slate-500">{o.customerEmail}</p>
                             </td>
                             <td className="py-3 px-3 text-slate-700">{o.medicineName} × {o.quantity}</td>
-                            <td className="py-3 px-3 font-semibold tabular-nums">₹{o.totalAmount}</td>
+                            <td className="py-3 px-3 text-slate-600">{o.pharmacyPartner}</td>
                             <td className="py-3 px-3 text-slate-500 tabular-nums">
                               {new Date(o.createdAt).toLocaleDateString('en-IN')}
                             </td>
@@ -1412,7 +1467,7 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
                     <tr>
                       <th className="py-3 px-4 font-semibold">Customer</th>
                       <th className="py-3 px-3 font-semibold">Username / Phone</th>
-                      <th className="py-3 px-3 font-semibold">Orders / Spent</th>
+                      <th className="py-3 px-3 font-semibold">Activity</th>
                       <th className="py-3 px-3 font-semibold">Status</th>
                       <th className="py-3 px-4 text-right font-semibold">Actions</th>
                     </tr>
@@ -1430,7 +1485,7 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
                         </td>
                         <td className="py-3 px-3 tabular-nums">
                           <p className="font-semibold text-slate-900">{c.totalOrders} orders</p>
-                          <p className="text-[11px] text-slate-500">₹{c.totalSpent.toLocaleString('en-IN')}</p>
+                          <p className="text-[11px] text-slate-500">{c.prescriptionCount} Rx</p>
                         </td>
                         <td className="py-3 px-3">
                           <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeClasses(c.status)}`}>
@@ -1476,9 +1531,9 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
                     <button
                       key={r}
                       type="button"
-                      onClick={() => setSalesRange(r)}
+                      onClick={() => setActivityRange(r)}
                       className={`rounded-lg px-3 py-1.5 text-xs font-semibold capitalize cursor-pointer ${
-                        salesRange === r ? 'bg-white text-[#0D9488] shadow-sm' : 'text-slate-600'
+                        activityRange === r ? 'bg-white text-[#0D9488] shadow-sm' : 'text-slate-600'
                       }`}
                     >
                       {r}
@@ -1516,7 +1571,7 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                 <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                   <h2 className="font-display text-base font-bold text-[#0F172A] mb-3 capitalize">
-                    {salesRange} Customers Graph
+                    {activityRange} Customers Graph
                   </h2>
                   <CustomerActivityChart points={activeCustomerPoints} />
                 </div>
@@ -2070,7 +2125,6 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
                       <p className="text-[11px] text-slate-500 font-mono">{ord.orderCode}</p>
                     </div>
                     <div className="text-right">
-                      <p className="font-bold">₹{ord.totalAmount}</p>
                       <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusBadgeClasses(ord.status)}`}>
                         {ord.status}
                       </span>
