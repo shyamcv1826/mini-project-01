@@ -596,20 +596,6 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
     }
   };
 
-  const handleUpdateOrderStatus = async (orderId: number, status: OrderStatus) => {
-    try {
-      await apiFetch(`/api/admin/orders/${orderId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
-      });
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
-      showToast(`Order marked ${status}`);
-      void loadAllData();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to update order status.');
-    }
-  };
-
   const handleReviewPrescription = async (status: 'APPROVED' | 'REJECTED') => {
     if (!reviewRx) return;
     try {
@@ -1019,7 +1005,10 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
                   </div>
                   <button
                     type="button"
-                    onClick={onSignOut}
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      onSignOut();
+                    }}
                     className="mt-1 w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
                   >
                     <LogOut className="h-3.5 w-3.5" />
@@ -1336,15 +1325,11 @@ export function AdminDashboard({ user, onUserUpdated, onSignOut }: AdminDashboar
                               {new Date(o.createdAt).toLocaleDateString('en-IN')}
                             </td>
                             <td className="py-3 px-4">
-                              <select
-                                value={o.status}
-                                onChange={(e) => void handleUpdateOrderStatus(o.id, e.target.value as OrderStatus)}
-                                className={`rounded-lg border px-2 py-1 text-[11px] font-semibold cursor-pointer ${statusBadgeClasses(o.status)}`}
+                              <span
+                                className={`inline-flex rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${statusBadgeClasses(o.status)}`}
                               >
-                                {ORDER_STATUSES.map((s) => (
-                                  <option key={s} value={s}>{s}</option>
-                                ))}
-                              </select>
+                                {o.status}
+                              </span>
                             </td>
                           </tr>
                         ))

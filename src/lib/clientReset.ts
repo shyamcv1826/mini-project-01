@@ -83,13 +83,18 @@ export async function clearClientAuthState(): Promise<void> {
         dbNames.map(
           (name) =>
             new Promise<void>((resolve) => {
+              const timer = window.setTimeout(resolve, 600);
+              const done = () => {
+                window.clearTimeout(timer);
+                resolve();
+              };
               try {
                 const req = window.indexedDB.deleteDatabase(name);
-                req.onsuccess = () => resolve();
-                req.onerror = () => resolve();
-                req.onblocked = () => resolve();
+                req.onsuccess = done;
+                req.onerror = done;
+                req.onblocked = done;
               } catch {
-                resolve();
+                done();
               }
             }),
         ),

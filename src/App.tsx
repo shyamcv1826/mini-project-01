@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import type { AppLanguage, AppUser } from './types.ts';
 import { auth, consumeGoogleRedirectResult, logOutFirebase } from './lib/firebase.ts';
-import { apiFetch, getSessionToken, setSessionToken } from './lib/api.ts';
+import { apiFetch, getRefreshToken, getSessionToken, setSessionToken } from './lib/api.ts';
 import {
   clearActiveClientUserMarker,
   clearClientAuthState,
@@ -53,6 +53,7 @@ export default function App() {
   const [resetToken, setResetToken] = useState<string | null>(null);
   const [verificationNotice, setVerificationNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const processedVerifyTokensRef = useRef<Set<string>>(new Set());
+  const suppressAutoRestoreRef = useRef(false);
 
   const onAdminRoute = isAdminPortalPath(pathname);
   const onBlockedAdminRoute = isBlockedLegacyAdminPath(pathname);
@@ -150,6 +151,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (suppressAutoRestoreRef.current) {
+      setBooting(false);
+      return;
+    }
     const portalHeader = { 'X-Auth-Portal': onAdminRoute ? 'admin' : 'patient' };
     const token = getSessionToken();
     const isTransientStatus = (err: unknown): boolean => {
@@ -162,6 +167,7 @@ export default function App() {
         headers: portalHeader,
       })
         .then(async (res) => {
+          if (suppressAutoRestoreRef.current) return;
           if (res.user) {
             if (!onAdminRoute && res.user.role === 'ADMIN') {
               setUser(res.user);
@@ -203,7 +209,7 @@ export default function App() {
       headers: portalHeader,
     }, { requireAuth: false })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || suppressAutoRestoreRef.current) return;
         if (res?.user) {
           cookieRestoreDone = true;
           applyUser(res.user);
@@ -239,7 +245,7 @@ export default function App() {
           },
           { requireAuth: false },
         );
-        if (cancelled) return;
+        if (cancelled || suppressAutoRestoreRef.current) return;
         if (res.needsOnboarding && res.firebaseUser) {
           setOnboarding({ firebaseUser: res.firebaseUser });
           setUser(null);
@@ -261,7 +267,7 @@ export default function App() {
       });
 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
-      if (getSessionToken() || cookieRestoreDone) {
+      if (suppressAutoRestoreRef.current || getSessionToken() || cookieRestoreDone) {
         setBooting(false);
         return;
       }
@@ -339,27 +345,51 @@ export default function App() {
     };
   }, [applyUser, onAdminRoute]);
 
-  const handleSignOut = async () => {
-    try {
-      await apiFetch('/api/auth/logout', { method: 'POST' }, { requireAuth: false });
-    } catch {
-      // Proceed with local sign-out even if offline
-    }
+  const handleSignOut = useCallback(async () => {
+    suppressAutoRestoreRef.current = true;
+    const sessionToken = getSessionToken();
+    const refreshToken = getRefreshToken();
+
+    // Update UI immediately so sign-out never feels stuck
     setSessionToken(null);
     clearActiveClientUserMarker();
-    await clearClientAuthState();
     setUser(null);
     setOnboarding(null);
+    setVerificationNotice(null);
+    setBooting(false);
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.replaceState({}, '', '/');
+      setPathname('/');
+    }
+
+    // Revoke server session & clear HttpOnly cookies (always send bearer/refresh token if available)
+    try {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 5000);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (sessionToken) {
+        headers.Authorization = `Bearer ${sessionToken}`;
+      }
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ refreshToken: refreshToken || undefined }),
+        signal: controller.signal,
+      }).finally(() => window.clearTimeout(timeout));
+    } catch {
+      // Proceed with local sign-out even if offline or timed out
+    }
+
+    // Sign out Firebase Auth BEFORE deleting IndexedDB so auth state releases cleanly
     try {
       await logOutFirebase();
     } catch {
       // Ignore if not signed in via Firebase
     }
-    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
-      window.history.replaceState({}, '', '/');
-      setPathname('/');
-    }
-  };
+
+    await clearClientAuthState();
+  }, []);
 
   const navigateTo = useCallback((nextPath: string) => {
     if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
@@ -438,6 +468,7 @@ export default function App() {
             verificationNotice={verificationNotice}
             onDismissVerificationNotice={() => setVerificationNotice(null)}
             onAuthenticated={(authedUser) => {
+              suppressAutoRestoreRef.current = false;
               setOnboarding(null);
               applyUser(authedUser);
               if (authedUser.role === 'ADMIN') {
@@ -447,6 +478,7 @@ export default function App() {
               }
             }}
             onNeedsOnboarding={(fbInfo) => {
+              suppressAutoRestoreRef.current = false;
               setOnboarding({ firebaseUser: fbInfo });
             }}
           />
@@ -455,6 +487,7 @@ export default function App() {
         <OnboardingModal
           firebaseUser={onboarding.firebaseUser}
           onComplete={(completedUser) => {
+            suppressAutoRestoreRef.current = false;
             setOnboarding(null);
             applyUser(completedUser);
           }}
@@ -468,6 +501,7 @@ export default function App() {
           verificationNotice={verificationNotice}
           onDismissVerificationNotice={() => setVerificationNotice(null)}
           onAuthenticated={(authedUser) => {
+            suppressAutoRestoreRef.current = false;
             setOnboarding(null);
             applyUser(authedUser);
             if (authedUser.role === 'ADMIN') {
@@ -477,6 +511,7 @@ export default function App() {
             }
           }}
           onNeedsOnboarding={(fbInfo) => {
+            suppressAutoRestoreRef.current = false;
             setOnboarding({ firebaseUser: fbInfo });
           }}
         />

@@ -229,19 +229,20 @@ function setSessionCookie(
 }
 
 function clearSessionCookie(res: express.Response, req: express.Request): void {
-  const secure = isRequestHttps(req);
-  const parts = [
+  // Emit both attribute variants so the cookie is cleared regardless of proxy protocol headers
+  const baseParts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
-    secure ? 'SameSite=None' : 'SameSite=Lax',
   ];
-  if (secure) {
-    parts.push('Secure', 'Partitioned');
+  res.append('Set-Cookie', [...baseParts, 'SameSite=Lax'].join('; '));
+  if (isRequestHttps(req)) {
+    res.append('Set-Cookie', [...baseParts, 'SameSite=None', 'Secure', 'Partitioned'].join('; '));
+  } else {
+    res.append('Set-Cookie', [...baseParts, 'SameSite=None', 'Secure'].join('; '));
   }
-  res.append('Set-Cookie', parts.join('; '));
 }
 
 function saveMedicineImageToDisk(dataUrl: string, labelHint = 'med'): string {
@@ -1782,12 +1783,25 @@ async function startServer() {
   app.post('/api/auth/logout', async (req: AuthRequest, res) => {
     try {
       const token = extractRequestAuthToken(req);
+      let revokedUserId: number | null = null;
       if (token && token.startsWith('mb.')) {
         const payload = verifySessionToken(token);
         if (payload?.userId) {
-          await revokeUserSessions(db, payload.userId);
-          logAuthEvent('auth.logout', { userId: payload.userId, ip: getClientIp(req) });
+          revokedUserId = payload.userId;
         }
+      }
+      if (!revokedUserId) {
+        const rawRefresh = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
+        if (rawRefresh.startsWith('mbr.')) {
+          const rPayload = verifyRefreshToken(rawRefresh);
+          if (rPayload?.userId) {
+            revokedUserId = rPayload.userId;
+          }
+        }
+      }
+      if (revokedUserId) {
+        await revokeUserSessions(db, revokedUserId);
+        logAuthEvent('auth.logout', { userId: revokedUserId, ip: getClientIp(req) });
       }
       clearSessionCookie(res, req);
       res.json({ ok: true });
